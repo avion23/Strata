@@ -45,31 +45,37 @@ kernel void mtp_cat(device const float* E [[buffer(0)]], device const float* X [
     }
 }
 
+static inline uint l32_ord_key_f32(float f) {
+    const uint u = as_type<uint>(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return 0u; // all NaNs -> 0u (< -Inf 0x007fffffu)
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+static inline ulong l32_pack_argmax(float f, uint idx) {
+    return (ulong(l32_ord_key_f32(f)) << 32) | ulong(~idx);
+}
+static inline int l32_unpack_argmax_idx(ulong packed) {
+    return packed == 0ul ? 0 : int(~uint(packed));
+}
+
 // the index of the largest logit of every row (the lowest on ties).  grid N, 1024 threads
 kernel void argmax_rows(device const float* logits [[buffer(0)]], device int* out [[buffer(1)]], constant int& V [[buffer(2)]],
                         uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     device const float* row = logits + (ulong)r * V;
-    float bv = -INFINITY;
-    int bi = 0x7FFFFFFF;
-    for (int i = int(tid); i < V; i += 1024) {
-        const float v = row[i];
-        if (v > bv) { bv = v; bi = i; }
-    }
+    ulong bp = 0ul;
+    for (int i = int(tid); i < V; i += 1024)
+        bp = max(bp, l32_pack_argmax(row[i], uint(i)));
     for (ushort o = 16; o >= 1; o >>= 1) {
-        const float ov = simd_shuffle_xor(bv, o);
-        const int oi = simd_shuffle_xor(bi, o);
-        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        const ulong op = (ulong(simd_shuffle_xor(uint(bp >> 32), o)) << 32) | ulong(simd_shuffle_xor(uint(bp), o));
+        bp = max(bp, op);
     }
-    threadgroup float sv[32];
-    threadgroup int si[32];
-    if ((tid & 31) == 0) { sv[tid >> 5] = bv; si[tid >> 5] = bi; }
+    threadgroup ulong sp[32];
+    if ((tid & 31) == 0) sp[tid >> 5] = bp;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {
-        float b = sv[0];
-        int i = si[0];
+        ulong b = sp[0];
         for (int w = 1; w < 32; ++w)
-            if (sv[w] > b || (sv[w] == b && si[w] < i)) { b = sv[w]; i = si[w]; }
-        out[r] = i;
+            b = max(b, sp[w]);
+        out[r] = l32_unpack_argmax_idx(b);
     }
 }
 
