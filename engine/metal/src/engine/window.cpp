@@ -581,7 +581,7 @@ private:
     int64_t n_vocab_ = 0;
     float eps_ = 1e-6f;
     // buffers
-    mtl::Buffer R_, bo_, inj_[2], xn_, lo_, qkv_, z_, al_, be_, yg_, logits_, ids_, wts_, plan_, plan_miss_, smap_miss_, h_, ye_, gsh_, ush_,
+    mtl::Buffer R_, bo_, inj_[2], xn_, lo_, yg_, logits_, ids_, wts_, plan_, plan_miss_, smap_miss_, h_, ye_, gsh_, ush_,
         ysh_, sg_, qfull_, kcur_, vcur_, iqr_, ikr_, qcur_, qidx_, scores_, qids_, tkcand_, tkcnt_, part_, cs_, lm_, apv_, api_, tokout_,
         emb_, pkey_, pval_, qkvL_, alL_, beL_, zL_, ydump_, keyn_, qn_, gated_, normW_, pleHist_;
     Act XA_, XF_, XY_, XQ_, XH_, XE_;
@@ -1311,8 +1311,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     max_cells_ = MAXC;
     auto A = [&](size_t bytes) { return cx_->alloc(bytes); };
     R_ = A(4 * MAXT * HC * N); bo_ = A(4 * MAXT * N); inj_[0] = A(4 * MAXT * HC); inj_[1] = A(4 * MAXT * HC);
-    xn_ = A(4 * MAXT * HC * N); lo_ = A(4 * MAXT * LR); qkv_ = A(4 * MAXT * G_CONV); z_ = A(4 * MAXT * G_ZV);
-    al_ = A(4 * MAXT * G_HV); be_ = A(4 * MAXT * G_HV); yg_ = A(4 * MAXT * G_ZV); logits_ = A(4 * MAXT * 512);
+    xn_ = A(4 * MAXT * HC * N); lo_ = A(4 * MAXT * LR); yg_ = A(4 * MAXT * G_ZV); logits_ = A(4 * MAXT * 512);
     ids_ = A(4 * MAXT * TOPK); wts_ = A(4 * MAXT * TOPK); plan_ = A(4 * P_INTS); plan_miss_ = A(4 * P_INTS); smap_miss_ = A(4 * 512); h_ = A(4 * MAXT * TOPK * NFF);
     ye_ = A(4 * MAXT * TOPK * N); gsh_ = A(4 * MAXT * NFF); ush_ = A(4 * MAXT * NFF); ysh_ = A(4 * MAXT * N);
     sg_ = A(4 * MAXT * 4); qfull_ = A(4 * MAXT * G_QFULL); kcur_ = A(4 * MAXT * G_KV); vcur_ = A(4 * MAXT * G_KV);
@@ -1947,21 +1946,17 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
     static const bool mma_dense = !(std::getenv("STRATA_METAL_MMA_DENSE") && std::string(std::getenv("STRATA_METAL_MMA_DENSE")) == "0");
     auto fq_it = (!wb && !mtp && !f16_enc_ && ty == ref::Q8_0) ? fq8_.find(t.name) : fq8_.end();
     const bool use_fq8 = kqp_metal_on_ && mma_dense && fq_it != fq8_.end();
-    // Keep non-FQ8 matrices (e.g. BF16 ple_key/ple_value/router) on a single exact reduction path across all T=1..64
-    // so Plain (T=2), MTP (T=4), DFlash2 (T=8..16), and C1..C64 are 100% bit-exact!
-    const bool use_mma_q8 = false;
-    const bool use_mma_bf16 = false;
     const bool wide_gemv = kqp_metal_on_ && ntok > 8;
     const bool sg_ok_ty = (ty == ref::Q8_0 || ty == ref::Q6_K || ty == ref::Q4_K || ty == ref::Q3_K ||
                            ty == ref::Q2_K || ty == ref::IQ4_XS || ty == ref::Q5_K ||
                            ((ty == ref::F32 || ty == ref::BF16) && L == 32 && K == 1));
-    const bool use_1row = kqp_metal_on_ && !use_fq8 && !use_mma_q8 && !use_mma_bf16 && ntok > 8 && n_out <= 64 && L == 32 && (K == 1 || K == 4) && Rr == 1 &&
+    const bool use_1row = kqp_metal_on_ && !use_fq8 && ntok > 8 && n_out <= 64 && L == 32 && (K == 1 || K == 4) && Rr == 1 &&
                           (ty == ref::F32 || ty == ref::BF16 || ty == ref::Q8_0);
-    const bool use_sg_sm = kqp_metal_on_ && !use_fq8 && !use_mma_q8 && !use_mma_bf16 && !use_1row && ntok > 8 && n_out < 1024 && L == 32 && K == 1 && Rr == 1 &&
+    const bool use_sg_sm = kqp_metal_on_ && !use_fq8 && !use_1row && ntok > 8 && n_out < 1024 && L == 32 && K == 1 && Rr == 1 &&
                            (ty == ref::F32 || ty == ref::BF16 || ty == ref::Q8_0);
-    const bool use_sg = kqp_metal_on_ && !use_fq8 && !use_mma_q8 && !use_mma_bf16 && !use_1row && !use_sg_sm && ntok > 8 && Rr == 1 && sg_ok_ty &&
+    const bool use_sg = kqp_metal_on_ && !use_fq8 && !use_1row && !use_sg_sm && ntok > 8 && Rr == 1 && sg_ok_ty &&
                         ((K == 1 && (L == 16 || L == 32 || L == 8)) || (K == 2 && L == 32));
-    const int k16 = (!use_fq8 && !use_mma_q8 && !use_mma_bf16 && !wide_gemv && !use_sg && !use_sg_sm && !use_1row && (f16_enc_ || (mtp && mtp_f16())) && x.n == n_in) ? x16_kind(ty) : -1;
+    const int k16 = (!use_fq8 && !wide_gemv && !use_sg && !use_sg_sm && !use_1row && (f16_enc_ || (mtp && mtp_f16())) && x.n == n_in) ? x16_kind(ty) : -1;
     const bool f16 = k16 >= 0 && gemv16_tile(L, Rr, S, K);
     GemvArgs a{(uint32_t) n_in, (uint32_t) n_out, (uint32_t) ntok, (uint32_t) ref::row_bytes(t.type, n_in), (uint32_t) n_in,
                (uint32_t) y_stride};
@@ -1985,19 +1980,7 @@ void Window::gemv(std::vector<mtl::Dispatch>& ds, const gguf::Tensor& t, const A
     d.args = {mtl::Arg::B(wb ? *wb : W_, t.offset),
               f16 ? mtl::Arg::B(x.b, x.x16_bytes() + (size_t) k16 * 2 * MAXT * n_in) : mtl::Arg::B(x.b, x.plane_bytes() * xkind(ty)),
               mtl::Arg::B(x.b, x.plane_bytes() * 4), mtl::Arg::B(y, y_off), mtl::Arg::V(a)};
-    if (use_mma_q8 || use_mma_bf16) {
-        const int mrt = (n_out > 2048) ? 2 : 1;
-        const int mks = (n_out <= 1024 && n_in >= 1024) ? 4 : 1;
-        const int msg = 4;
-        const int mrs = msg / mks;
-        const std::string fn = std::string(use_mma_q8 ? "gemv_mma_q8_" : "gemv_mma_bf16_") +
-                               std::to_string(mrt) + "_" + std::to_string(msg) + "_" + std::to_string(mks);
-        d.p = P(lib_, fn, mtl::Constants().i(0, ntok), fn + "#" + std::to_string(ntok));
-        const int rpt = mrs * mrt * 8;
-        d.grid[0] = (uint32_t) ((n_out + rpt - 1) / rpt);
-        d.grid[1] = (uint32_t) ((ntok + 15) / 16);
-        d.tg[0] = (uint32_t) (msg * 32);
-    } else if (use_1row) {
+    if (use_1row) {
         const std::string fn = "gemv_1row_" + std::to_string(ty);
         d.p = P(lib_, fn, {}, fn);
         d.grid[0] = (uint32_t) ntok;
@@ -2089,22 +2072,12 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
     const auto fq_up_it = (kqp_metal_on_ && mma_hc && !f16_enc_ && q8u) ? fq8_.find(tup.name) : fq8_.end();
     const bool use_grd_fq8 = fq_dn_it != fq8_.end();
     const bool use_gru_fq8 = fq_up_it != fq8_.end();
-    const bool use_grd_mma = false;
-    const bool use_gru_mma = false;
-    const bool use_grd_sg = !use_grd_fq8 && !use_grd_mma && kqp_metal_on_ && ntok > 8 && q8 && !injf;
-    const bool use_gru_sg = !use_gru_fq8 && !use_gru_mma && kqp_metal_on_ && ntok > 8 && q8u;
+    const bool use_grd_sg = !use_grd_fq8 && kqp_metal_on_ && ntok > 8 && q8 && !injf;
+    const bool use_gru_sg = !use_gru_fq8 && kqp_metal_on_ && ntok > 8 && q8u;
     if (use_grd_fq8) {
         d2.p = P(lib_, "gr_down_fq8", mtl::Constants().i(1, ntok), "gr_down_fq8#" + std::to_string(ntok));
         d2.args = {mtl::Arg::B(FQ8_, fq_dn_it->second.q_off), mtl::Arg::B(FQ8_, fq_dn_it->second.s_off),
                    mtl::Arg::B(xn_), mtl::Arg::B(lo_), mtl::Arg::B(inj_[1 - cur_inj_]), mtl::Arg::V(a)};
-        d2.grid[0] = (uint32_t) ((LR + HC + 7) / 8);
-        d2.grid[1] = (uint32_t) ((ntok + 15) / 16);
-        d2.tg[0] = 256;
-    } else if (use_grd_mma) {
-        const char* dn = injf ? "gr_down_mma_q8f" : "gr_down_mma_q8";
-        d2.p = P(lib_, dn, mtl::Constants().i(1, ntok), std::string(dn) + "#" + std::to_string(ntok));
-        d2.args = {mtl::Arg::B(*bd, od), mtl::Arg::B(*bi, oi), mtl::Arg::B(xn_), mtl::Arg::B(lo_),
-                   mtl::Arg::B(inj_[1 - cur_inj_]), mtl::Arg::V(a)};
         d2.grid[0] = (uint32_t) ((LR + HC + 7) / 8);
         d2.grid[1] = (uint32_t) ((ntok + 15) / 16);
         d2.tg[0] = 256;
@@ -2136,8 +2109,8 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
     }
     push(ds, d2);
     mtl::Dispatch d3;
-    const bool use_up16 = !wide && !use_gru_fq8 && !use_gru_mma && f16_enc_ && q8u && !hc16_off;
-    const char* up = use_gru_fq8 ? "gr_up_fq8" : (use_gru_mma ? "gr_up_mma_q8" : (use_gru_sg ? "gr_up_sg_q8" : (wide ? (q8u ? "gr_upw_q8" : "gr_upw") : (use_up16 ? "gr_up16_q8" : (q8u ? (hcld ? "gr_upp_q8" : "gr_up_q8") : "gr_up")))));
+    const bool use_up16 = !wide && !use_gru_fq8 && f16_enc_ && q8u && !hc16_off;
+    const char* up = use_gru_fq8 ? "gr_up_fq8" : (use_gru_sg ? "gr_up_sg_q8" : (wide ? (q8u ? "gr_upw_q8" : "gr_upw") : (use_up16 ? "gr_up16_q8" : (q8u ? (hcld ? "gr_upp_q8" : "gr_up_q8") : "gr_up"))));
     mtl::Constants upc = x16c(mtl::Constants().i(1, ntok));
     std::string upk = x16k(std::string(up) + "#" + std::to_string(ntok));
     if (use_up16 && raw_x16_only_) { upc.b(26, true); upk += "#r"; }
