@@ -561,7 +561,8 @@ kernel void mm_gu2(device const uchar* W [[buffer(0)]], device const half* XS [[
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     const int2 tl = tiles[tg.y];
-    const int e = tl.x, row0 = tl.y, f0 = int(tg.x) * TN;
+    const bool is_tail = (TM == 16) && mm_m8_tail && ((uint(tl.y) & MM_TAIL_ROW) != 0u);
+    const int e = tl.x, row0 = is_tail ? int(uint(tl.y) & ~MM_TAIL_ROW) : tl.y, f0 = int(tg.x) * TN;
     device const uchar* E = kArena ? arena_slot(smap[e], W, W1, W2, W3) : W + ulong(e) * a.gu_stride;
     device const uchar* g0 = E + a.gate_off;
     device const uchar* u0 = E + a.up_off;
@@ -584,13 +585,16 @@ kernel void mm_gu2(device const uchar* W [[buffer(0)]], device const half* XS [[
             if (mm_probe != 2) {
                 for (int k = 0; k < TK; k += 8) {
                     simdgroup_half8x8 ma[MB];
-                    for (int m = 0; m < MB; ++m)
+                    for (int m = 0; m < MB; ++m) {
+                        if (is_tail && m > 0) continue;
                         simdgroup_load(ma[m], XS + ulong(row0 + m * 8) * a.n_embd + k0 + k, a.n_embd);
+                    }
                     for (int q = 0; q < NQ; ++q) {
                         simdgroup_half8x8 mg, mu;
                         simdgroup_load(mg, wg[sg] + (q * 8) * TK + k, TK, ulong2(0, 0), true);
                         simdgroup_load(mu, wu[sg] + (q * 8) * TK + k, TK, ulong2(0, 0), true);
                         for (int m = 0; m < MB; ++m) {
+                            if (is_tail && m > 0) continue;
                             simdgroup_multiply_accumulate(accg[m][q], ma[m], mg, accg[m][q]);
                             simdgroup_multiply_accumulate(accu[m][q], ma[m], mu, accu[m][q]);
                         }
@@ -602,6 +606,7 @@ kernel void mm_gu2(device const uchar* W [[buffer(0)]], device const half* XS [[
         for (int q = 0; q < NQ; ++q) {
             const int f = fbase + q * 8;
             for (int m = 0; m < MB; ++m) {
+                if (is_tail && m > 0) continue;
                 simdgroup_store(accg[m][q], og[sg], 8);
                 simdgroup_store(accu[m][q], ou[sg], 8);
                 simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -632,6 +637,7 @@ kernel void mm_gu2(device const uchar* W [[buffer(0)]], device const half* XS [[
             simdgroup_barrier(mem_flags::mem_threadgroup);
             if (mm_probe != 2) {
                 for (int m = 0; m < MB; ++m) {
+                    if (is_tail && m > 0) continue;
                     for (int k = 0; k < TK; k += 8) {
                         simdgroup_half8x8 ma, mg, mu;
                         simdgroup_load(ma, XS + ulong(row0 + m * 8) * a.n_embd + k0 + k, a.n_embd);
@@ -645,6 +651,7 @@ kernel void mm_gu2(device const uchar* W [[buffer(0)]], device const half* XS [[
             simdgroup_barrier(mem_flags::mem_threadgroup);
         }
         for (int m = 0; m < MB; ++m) {
+            if (is_tail && m > 0) continue;
             simdgroup_store(accg[m], og[sg], 8);
             simdgroup_store(accu[m], ou[sg], 8);
             simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -678,7 +685,8 @@ kernel void mm_down2(device const uchar* W [[buffer(0)]], device const half* HS 
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     const int2 tl = tiles[tg.y];
-    const int e = tl.x, row0 = tl.y, d0 = int(tg.x) * TN;
+    const bool is_tail = (TM == 16) && mm_m8_tail && ((uint(tl.y) & MM_TAIL_ROW) != 0u);
+    const int e = tl.x, row0 = is_tail ? int(uint(tl.y) & ~MM_TAIL_ROW) : tl.y, d0 = int(tg.x) * TN;
     device const uchar* E = kArena ? arena_slot(smap[e], W, W1, W2, W3) : W + ulong(e) * a.d_stride;
     device const uchar* w0 = E + a.down_off;
     if (FUSE_Q) {
@@ -691,20 +699,26 @@ kernel void mm_down2(device const uchar* W [[buffer(0)]], device const half* HS 
             simdgroup_barrier(mem_flags::mem_threadgroup);
             for (int k = 0; k < TK; k += 8) {
                 simdgroup_half8x8 ma[MB];
-                for (int m = 0; m < MB; ++m)
+                for (int m = 0; m < MB; ++m) {
+                    if (is_tail && m > 0) continue;
                     simdgroup_load(ma[m], HS + ulong(row0 + m * 8) * a.n_ff + k0 + k, a.n_ff);
+                }
                 for (int q = 0; q < NQ; ++q) {
                     simdgroup_half8x8 mw;
                     simdgroup_load(mw, wd[sg] + (q * 8) * TK + k, TK, ulong2(0, 0), true);
-                    for (int m = 0; m < MB; ++m)
+                    for (int m = 0; m < MB; ++m) {
+                        if (is_tail && m > 0) continue;
                         simdgroup_multiply_accumulate(acc[m][q], ma[m], mw, acc[m][q]);
+                    }
                 }
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
         }
         for (int q = 0; q < NQ; ++q)
-            for (int m = 0; m < MB; ++m)
+            for (int m = 0; m < MB; ++m) {
+                if (is_tail && m > 0) continue;
                 simdgroup_store(acc[m][q], YE + ulong(row0 + m * 8) * a.n_embd + dbase + q * 8, a.n_embd);
+            }
         return;
     }
     for (int q = 0; q < NQ; ++q) {
@@ -715,6 +729,7 @@ kernel void mm_down2(device const uchar* W [[buffer(0)]], device const half* HS 
             stage_w<F, 8, TK>(w0 + ulong(d) * a.d_row, a.d_row, k0, wd[sg], tab, lane, 32);
             simdgroup_barrier(mem_flags::mem_threadgroup);
             for (int m = 0; m < MB; ++m) {
+                if (is_tail && m > 0) continue;
                 for (int k = 0; k < TK; k += 8) {
                     simdgroup_half8x8 ma, mw;
                     simdgroup_load(ma, HS + ulong(row0 + m * 8) * a.n_ff + k0 + k, a.n_ff);
@@ -724,12 +739,15 @@ kernel void mm_down2(device const uchar* W [[buffer(0)]], device const half* HS 
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
         }
-        for (int m = 0; m < MB; ++m)
+        for (int m = 0; m < MB; ++m) {
+            if (is_tail && m > 0) continue;
             simdgroup_store(acc[m], YE + ulong(row0 + m * 8) * a.n_embd + d, a.n_embd);
+        }
     }
 }
 #endif
 
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 template <int F, int TM, int TN, int TK, int SG>
 kernel void mm_gu2(device const uchar* W [[buffer(0)]], device const half* XS [[buffer(1)]],
                    device half* HS [[buffer(2)]], device const int2* tiles [[buffer(3)]], constant MmArgs& a [[buffer(4)]],
@@ -766,6 +784,7 @@ kernel void mm_down2(device const uchar* W [[buffer(0)]], device const half* HS 
         mm_down2_tile<F, TM, TN, TK, SG>(W, HS, YE, a, smap, W1, W2, W3, tl.x, tl.y, d0, tid, wd, tab);
     }
 }
+#endif
 
 #define MMGU2_(F, M, N, K, S) template [[host_name("mm_gu2_" #F "_" #M "_" #N "_" #K "_" #S)]] kernel decltype(mm_gu2<F, M, N, K, S>) mm_gu2<F, M, N, K, S>;
 #define MMDN2_(F, M, N, K, S) template [[host_name("mm_down2_" #F "_" #M "_" #N "_" #K "_" #S)]] kernel decltype(mm_down2<F, M, N, K, S>) mm_down2<F, M, N, K, S>;
