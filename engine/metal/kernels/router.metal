@@ -70,9 +70,11 @@ kernel void router_route(device const uchar* W [[buffer(0)]], device const float
         if (lane == 0 && row < int(ga.n_out)) logits[t * int(ga.y_stride) + row] = v;
     }
     // the last threadgroup to finish routes
-    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     threadgroup_barrier(mem_flags::mem_device);
-    if (tid == 0) last = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed) == ngx - 1 ? 1u : 0u;
+    if (tid == 0) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        last = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed) == ngx - 1 ? 1u : 0u;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!last) return;
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);

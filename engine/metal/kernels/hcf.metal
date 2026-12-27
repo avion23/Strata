@@ -78,14 +78,13 @@ static inline void hcf_norm(device const float* R, device const float* w_norm, d
 
 // the last-arrival protocol (router_route's): true in the one threadgroup that runs the follow-on work
 static inline bool hcf_last(device atomic_uint* counter, uint ngx, ushort tid, threadgroup uint* last) {
-#if !defined(HCF_NOFENCE1) && !defined(HCF_T0FENCE1)
-    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-#endif
     threadgroup_barrier(mem_flags::mem_device);
-#ifdef HCF_T0FENCE1
-    if (tid == 0) atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    if (tid == 0) {
+#ifndef HCF_NOFENCE1
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
 #endif
-    if (tid == 0) *last = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed) == ngx - 1 ? 1u : 0u;
+        *last = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed) == ngx - 1 ? 1u : 0u;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const bool l = *last != 0;
 #ifndef HCF_NOFENCE2
