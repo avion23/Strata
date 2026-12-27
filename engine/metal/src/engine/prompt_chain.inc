@@ -403,7 +403,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     };
     auto gemm = [&](const mtl::Buffer& A, const mtl::Buffer& B, const mtl::Buffer& Y, int M, int Nn, int K, bool barrier = true) {
         int tm = 64, tn = Nn <= 64 ? 32 : 64, sg = 4;
-        gemm_tile(cx_->device_name(), Nn, K, tm, tn, sg);
+        gemm_tile(cx_->device_name(), M, Nn, K, tm, tn, sg);
         const std::string fn = "gemm_f16_" + std::to_string(tm) + "_" + std::to_string(tn) + "_" + std::to_string(sg);
         PcGemmArgs g{M, Nn, K, 0};
         D(P_(b.lib, fn), {mtl::Arg::B(A), mtl::Arg::B(B), mtl::Arg::B(Y), mtl::Arg::V(g)}, (Nn + tn - 1) / tn, (M + tm - 1) / tm, (uint32_t) (32 * sg), 1, barrier);
@@ -1018,7 +1018,7 @@ bool Window::pc_chunk_multi(const std::vector<MultiSeg>& chunk_segs, int nT, std
     };
     auto gemm = [&](const mtl::Buffer& A, const mtl::Buffer& B, const mtl::Buffer& Y, int M, int Nn, int K) {
         int tm = 64, tn = Nn <= 64 ? 32 : 64, sg = 4;
-        gemm_tile(cx_->device_name(), Nn, K, tm, tn, sg);
+        gemm_tile(cx_->device_name(), M, Nn, K, tm, tn, sg);
         const std::string fn = "gemm_f16_" + std::to_string(tm) + "_" + std::to_string(tn) + "_" + std::to_string(sg);
         PcGemmArgs g{M, Nn, K, 0};
         D(P_(b.lib, fn), {mtl::Arg::B(A), mtl::Arg::B(B), mtl::Arg::B(Y), mtl::Arg::V(g)}, (Nn + tn - 1) / tn, (M + tm - 1) / tm, (uint32_t) (32 * sg));

@@ -104,14 +104,16 @@ static const char* gdn_scan_name(const std::string& device, int T) {
     return "gdn_scanr_4";
 }
 
-// The M5 / M1 Ultra dense GEMM tiles for the prompt (bit-identical to the 64 x 64 tile: the tile only splits the output).
+// The M5 / M4 Pro-Max / M1 Ultra dense GEMM tiles for the prompt (bit-identical to the 64 x 64 tile: the tile only splits the output).
 // STRATA_METAL_GEMM_TILES=0 keeps the old tiles everywhere.
-static void gemm_tile(const std::string& device, int Nn, int K, int& tm, int& tn, int& sg) {
+static void gemm_tile(const std::string& device, int M, int Nn, int K, int& tm, int& tn, int& sg) {
     static const bool off = [] { const char* e = std::getenv("STRATA_METAL_GEMM_TILES"); return e && std::string(e) == "0"; }();
     if (off) return;
     if (device.rfind("Apple M5", 0) == 0) {
         if (Nn == strata_metal::geo::N && K == strata_metal::geo::ZV) { tm = 64; tn = 128; sg = 4; }
         else if (Nn >= 6144) { tm = 128; tn = 64; sg = 4; }
+    } else if (device == "Apple M4 Pro" || device == "Apple M4 Max") {
+        if (M <= 1024 && Nn <= 384 && K >= 8192) { tm = 32; tn = 32; sg = 2; }
     } else if (device == "Apple M1 Ultra") {
         // mm_bench on M1 Ultra: 64_32_2 hits 14.38 TFLOP/s (vs 64_64_4 13.97) and doubles grid occupancy for narrow N (hc_down N=260, K=8192)
         if (Nn >= 128 && Nn <= 512 && K >= 2048) { tm = 64; tn = 32; sg = 2; }
