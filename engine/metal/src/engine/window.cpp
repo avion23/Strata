@@ -87,7 +87,7 @@ namespace strata::metal_engine {
 // The prompt GDN scan kernel, chosen by chip and prompt length (gdn_prompt.metal, gdn_scan_r<IB, TB>; every choice is
 // bit-identical to gdn_scanr_4: the token order and the arithmetic are the same, only the staged block size TB changes, which
 // changes the threadgroup memory a core can hold at once).  Measured by metal/tests/gdn_chunk_bench:
-//   Apple M4 (the base chip): gdn_scanr_4_8, 1.16x on the scan, 1.11x on the GDN prompt stage, T 512..32K
+//   Apple M4 family (M4 / M4 Pro / M4 Max): gdn_scanr_4_8, 1.16x on the scan, 1.11x on the GDN prompt stage, T 512..32K
 //   Apple M5 Max: gdn_scanr_4_4 from T >= 4096 (1.04x at 4K, 1.10x at 16K); below that the default is as fast
 //   anything else (other chips, unknown names): gdn_scanr_4 as before
 // STRATA_METAL_GDN_SCAN=<gdn_scanr_4 | gdn_scanr_4_8 | gdn_scanr_4_4 | gdn_scanr_4_2> forces a kernel (A/B and diagnosis).
@@ -98,7 +98,7 @@ static const char* gdn_scan_name(const std::string& device, int T) {
         return (s == "gdn_scanr_4" || s == "gdn_scanr_4_8" || s == "gdn_scanr_4_4" || s == "gdn_scanr_4_2") ? s : std::string();
     }();
     if (!forced.empty()) return forced.c_str();
-    if (device == "Apple M4") return "gdn_scanr_4_8";
+    if (device.rfind("Apple M4", 0) == 0) return "gdn_scanr_4_8";
     if (device == "Apple M1 Ultra") return "gdn_scanr_4_8";
     if (device == "Apple M5 Max" && T >= 4096) return "gdn_scanr_4_4";
     return "gdn_scanr_4";
