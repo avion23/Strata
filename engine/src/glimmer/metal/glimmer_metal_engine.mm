@@ -1108,12 +1108,12 @@ struct GlimmerEngine::Impl {
                 const GgufTensorInfo* ti = gm.find_tensor(it->tensor_name, &shard_idx);
                 if (!ti) continue;
                 MetalBuf compact = ctx.alloc_shared(it->orig_bytes, false);
-                if (!compact.valid()) break;
+                if (!compact.valid()) continue;
                 try {
                     gm.read_tensor_slice(shard_idx, *ti, 0, compact.cpu_ptr, it->orig_bytes);
                 } catch (...) {
                     ctx.free_buf(compact);
-                    break;
+                    continue;
                 }
                 ctx.free_buf(it->mat->buf);
                 it->mat->buf = compact;

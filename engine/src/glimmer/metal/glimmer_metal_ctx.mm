@@ -80,6 +80,7 @@ struct MetalCtx::Impl {
 
 MetalCtx::MetalCtx() : impl_(new Impl()) {
     @autoreleasepool {
+      try {
         impl_->dev = MTLCreateSystemDefaultDevice();
         if (!impl_->dev) {
             throw std::runtime_error("MetalCtx: no Metal GPU device available");
@@ -180,14 +181,38 @@ MetalCtx::MetalCtx() : impl_(new Impl()) {
                      caps_.apple_family, caps_.has_metal4 ? 1 : 0,
                      caps_.phys_mem_bytes / (1024.0 * 1024.0 * 1024.0),
                      caps_.rec_working_set_bytes / (1024.0 * 1024.0 * 1024.0));
+      } catch (...) {
+        if (impl_) {
+            for (void* raw : impl_->live_bufs) {
+                id<MTLBuffer> b = (__bridge_transfer id<MTLBuffer>)raw;
+                (void)b;
+            }
+            impl_->live_bufs.clear();
+            delete impl_;
+            impl_ = nullptr;
+        }
+        throw;
+      }
     }
 }
 
 MetalCtx::~MetalCtx() {
     @autoreleasepool {
         if (impl_) {
-            try { wait_idle(); } catch (...) {}
-            try { flush_binary_archive(); } catch (...) {}
+            try {
+                wait_idle();
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[glimmer-metal] ~MetalCtx wait_idle error: %s\n", e.what());
+            } catch (...) {
+                std::fprintf(stderr, "[glimmer-metal] ~MetalCtx wait_idle error: unknown\n");
+            }
+            try {
+                flush_binary_archive();
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[glimmer-metal] ~MetalCtx flush_binary_archive error: %s\n", e.what());
+            } catch (...) {
+                std::fprintf(stderr, "[glimmer-metal] ~MetalCtx flush_binary_archive error: unknown\n");
+            }
             for (void* raw : impl_->live_bufs) {
                 id<MTLBuffer> b = (__bridge_transfer id<MTLBuffer>)raw;
                 (void)b;
