@@ -250,8 +250,8 @@ bool Window::pc_setup(int C) {
     b.Wik = F16((size_t) G_ID * N); b.Wr = F16((size_t) nexp_ * N); b.Wsg = F16((size_t) N); b.Wshg = F16((size_t) NFF * N);
     b.Wshu = F16((size_t) NFF * N); b.Wshd = F16((size_t) N * NFF);
     // the PLE block's rows and projections
-    b.pemb = F32(MT * N); b.pembh = F16(MT * N); b.pkey = F32(MT * G_HCD); b.pval = F32(MT * N); b.keyn = F32(MT * G_HCD);
-    b.qn = F32(MT * G_HCD); b.gated = F32(MT * G_HCD); b.normW = F32(MT * G_HCD);
+    b.pemb = F32(MT * N); b.pembh = F16(MT * N); b.pkey = F32(MT * G_HCD); b.pval = F32(MT * N);
+    b.gated = F32(MT * G_HCD); b.normW = F32(MT * G_HCD);
     if (had_on_) b.mixr = F32(MT * N);
     b.Wpk = F16((size_t) G_HCD * N); b.Wpv = F16((size_t) N * N);
     // b.meta's gate/up and down grids are mm_scan's to write, one layer's worth per layer, from the plan (pc_chunk):
@@ -839,12 +839,10 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             gemm(b.pembh, b.Wpv, b.pval, nT, N, N);
             struct PleArgs { uint32_t n_embd, hc; float eps; } pa2{N, HC, strata::kernels::NG_RMS_EPS};
             auto off = [&](const char* n) { return T(n).offset; };
-            D(P(lple_, "ple_gnorm", {}, "ple_gnorm"), {mtl::Arg::B(b.pkey), mtl::Arg::B(W_, off("blk.1.ple_norm_key.weight")),
-                                                       mtl::Arg::B(b.keyn), mtl::Arg::V(pa2)}, HC, nT, 256);
-            D(P(lple_, "ple_gnorm", {}, "ple_gnorm"), {mtl::Arg::B(b.R), mtl::Arg::B(W_, off("blk.1.ple_norm_query.weight")),
-                                                       mtl::Arg::B(b.qn), mtl::Arg::V(pa2)}, HC, nT, 256);
-            D(P(lple_, "ple_gate_norm", {}, "ple_gate_norm"),
-              {mtl::Arg::B(b.keyn), mtl::Arg::B(b.qn), mtl::Arg::B(b.pval), mtl::Arg::B(W_, off("blk.1.ple_norm_conv.weight")),
+            D(P(lple_, "ple_fused_gate_norm", {}, "ple_fused_gate_norm"),
+              {mtl::Arg::B(b.pkey), mtl::Arg::B(W_, off("blk.1.ple_norm_key.weight")),
+               mtl::Arg::B(b.R), mtl::Arg::B(W_, off("blk.1.ple_norm_query.weight")),
+               mtl::Arg::B(b.pval), mtl::Arg::B(W_, off("blk.1.ple_norm_conv.weight")),
                mtl::Arg::B(b.gated), mtl::Arg::B(b.normW), mtl::Arg::V(pa2)}, HC, nT, 256);
             D(P(lple_, "ple_conv_add", {}, "ple_conv_add"),
               {mtl::Arg::B(pleHist_), mtl::Arg::B(b.normW), kw_arg(), mtl::Arg::B(b.gated),
@@ -1383,12 +1381,10 @@ bool Window::pc_chunk_multi(const std::vector<MultiSeg>& chunk_segs, int nT, std
             gemm(b.pembh, b.Wpv, b.pval, nT, N, N);
             struct PleArgs { uint32_t n_embd, hc; float eps; } pa2{N, HC, strata::kernels::NG_RMS_EPS};
             auto off = [&](const char* n) { return T(n).offset; };
-            D(P(lple_, "ple_gnorm", {}, "ple_gnorm"), {mtl::Arg::B(b.pkey), mtl::Arg::B(W_, off("blk.1.ple_norm_key.weight")),
-                                                       mtl::Arg::B(b.keyn), mtl::Arg::V(pa2)}, HC, nT, 256);
-            D(P(lple_, "ple_gnorm", {}, "ple_gnorm"), {mtl::Arg::B(b.R), mtl::Arg::B(W_, off("blk.1.ple_norm_query.weight")),
-                                                       mtl::Arg::B(b.qn), mtl::Arg::V(pa2)}, HC, nT, 256);
-            D(P(lple_, "ple_gate_norm", {}, "ple_gate_norm"),
-              {mtl::Arg::B(b.keyn), mtl::Arg::B(b.qn), mtl::Arg::B(b.pval), mtl::Arg::B(W_, off("blk.1.ple_norm_conv.weight")),
+            D(P(lple_, "ple_fused_gate_norm", {}, "ple_fused_gate_norm"),
+              {mtl::Arg::B(b.pkey), mtl::Arg::B(W_, off("blk.1.ple_norm_key.weight")),
+               mtl::Arg::B(b.R), mtl::Arg::B(W_, off("blk.1.ple_norm_query.weight")),
+               mtl::Arg::B(b.pval), mtl::Arg::B(W_, off("blk.1.ple_norm_conv.weight")),
                mtl::Arg::B(b.gated), mtl::Arg::B(b.normW), mtl::Arg::V(pa2)}, HC, nT, 256);
             for (const auto& sp : spans) {
                 const size_t o_hc = (size_t) sp.off * G_HCD * 4;

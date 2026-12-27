@@ -310,7 +310,7 @@ struct PromptBufs {
     mtl::Buffer R, R2, bo, inj[2], xn, xnh, V, loh, mixed, mixh, qkv, z, al, be, yg, ygh, gqn, gkn, gvc, ggb, gkq, go, qfull,
         kcur, vcur, iqr, ikr, qcur, qcurh, qidx, scores, qids, part, XQ, xqh, logits, ids, wts, bcnt, boff, eoff, tiles, meta,
         stok, sw, pos, XS, HS, YE, yr, gsh, ush, hh, ys, sgv, WD, WU, Wqkv, Wz, Wal, Wbe, Wout, Wq, Wk, Wv, Wiq, Wik, Wr,
-        Wsg, Wshg, Wshu, Wshd, yf, Wcat, pemb, pembh, pkey, pval, keyn, qn, gated, normW, Wpk, Wpv, mixr, GU,
+        Wsg, Wshg, Wshu, Wshd, yf, Wcat, pemb, pembh, pkey, pval, gated, normW, Wpk, Wpv, mixr, GU,
         gwy_U, gwy_W, gwy_lg, gwy_M;
     // Buffer has no releasing destructor. Keep each allocation once for workspace growth.
     std::vector<mtl::Buffer> owned;
@@ -581,7 +581,7 @@ private:
     // buffers
     mtl::Buffer R_, bo_, inj_[2], xn_, lo_, qkv_, z_, al_, be_, yg_, logits_, ids_, wts_, plan_, plan_miss_, smap_miss_, h_, ye_, gsh_, ush_,
         ysh_, sg_, qfull_, kcur_, vcur_, iqr_, ikr_, qcur_, qidx_, scores_, qids_, tkcand_, tkcnt_, part_, cs_, lm_, apv_, api_, tokout_,
-        emb_, pkey_, pval_, qkvL_, alL_, beL_, zL_, ydump_, keyn_, qn_, gated_, normW_, pleHist_;
+        emb_, pkey_, pval_, qkvL_, alL_, beL_, zL_, ydump_, gated_, normW_, pleHist_;
     Act XA_, XF_, XY_, XQ_, XH_, XE_;
     bool tk_split_now_ = false;   // this window's selection takes qsa_topk_part + qsa_topk_merge (run() sets it; part of the window key)
     mtl::Buffer h16_;   // STRATA_METAL_F16: the routed gate/up's h as half, for the down
@@ -1556,7 +1556,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     }
     qkvL_ = A(4 * NGS * MAXT * G_CONV); alL_ = A(4 * NGS * MAXT * G_HV); beL_ = A(4 * NGS * MAXT * G_HV);
     zL_ = A(4 * NGS * MAXT * G_ZV); ydump_ = A(4 * MAXT * G_ZV);
-    keyn_ = A(4 * MAXT * G_HCD); qn_ = A(4 * MAXT * G_HCD); gated_ = A(4 * MAXT * G_HCD); normW_ = A(4 * MAXT * G_HCD);
+    gated_ = A(4 * MAXT * G_HCD); normW_ = A(4 * MAXT * G_HCD);
     mrope_ = A(12 * (size_t) (MAXC + 16));
     if (sx_on_) { sxr_ = A(4 * (size_t) MAXT * N); sgu_ = A(4 * (size_t) MAXT * TOPK * 2 * NFF); sxg_ = A(4 * (776 + (size_t) MAXT * TOPK)); }
     bigs_ok_ = g_slot_cap > 0;
@@ -3258,18 +3258,11 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         // the PLE block on the GPU (msl/ple.metal): norms, gate, conv, the residual update
         struct PleArgs { uint32_t n_embd, hc; float eps; } pa{N, HC, strata::kernels::NG_RMS_EPS};
         auto off = [&](const char* n) { return T(n).offset; };
-        mtl::Dispatch g1, g2, g3, g4;
-        g1.p = P(lple_, "ple_gnorm", {}, "ple_gnorm");
-        g1.args = {mtl::Arg::B(pkey_), mtl::Arg::B(W_, off("blk.1.ple_norm_key.weight")), mtl::Arg::B(keyn_), mtl::Arg::V(pa)};
-        g1.grid[0] = HC; g1.grid[1] = Tn; g1.tg[0] = 256;
-        push(ds, g1);
-        g2.p = g1.p;
-        g2.args = {mtl::Arg::B(R_), mtl::Arg::B(W_, off("blk.1.ple_norm_query.weight")), mtl::Arg::B(qn_), mtl::Arg::V(pa)};
-        g2.grid[0] = HC; g2.grid[1] = Tn; g2.tg[0] = 256;
-        nb_ = true;   // beside the key norm
-        push(ds, g2);
-        g3.p = P(lple_, "ple_gate_norm", {}, "ple_gate_norm");
-        g3.args = {mtl::Arg::B(keyn_), mtl::Arg::B(qn_), mtl::Arg::B(pval_), mtl::Arg::B(W_, off("blk.1.ple_norm_conv.weight")),
+        mtl::Dispatch g3, g4;
+        g3.p = P(lple_, "ple_fused_gate_norm", {}, "ple_fused_gate_norm");
+        g3.args = {mtl::Arg::B(pkey_), mtl::Arg::B(W_, off("blk.1.ple_norm_key.weight")),
+                   mtl::Arg::B(R_), mtl::Arg::B(W_, off("blk.1.ple_norm_query.weight")),
+                   mtl::Arg::B(pval_), mtl::Arg::B(W_, off("blk.1.ple_norm_conv.weight")),
                    mtl::Arg::B(gated_), mtl::Arg::B(normW_), mtl::Arg::V(pa)};
         g3.grid[0] = HC; g3.grid[1] = Tn; g3.tg[0] = 256;
         push(ds, g3);
@@ -5654,7 +5647,7 @@ struct Window::PromptGemm {
     mtl::Buffer slab;   // single backing MTLBuffer when region != nullptr (views use .bias to avoid illegal cross-MTLBuffer aliasing)
     mtl::Buffer R, bo, inj[2], xnh, V, loh, mixed, mixh, qkv, z, al, be, yf, ygh, gqn, gkn, gvc, ggb, gkq, go, yg, qfull, kcur, vcur,
         iqr, ikr, qcur, qcurh, qidx, scores, qids, part, XQ, xqh, logits, ids, wts, bcnt, boff, eoff, tiles, meta, stok, sw, pos,
-        XS, HS, YE, yr, gsh, ush, hh, ys, sgv, emb, embh, pkey, pval, keyn, qn, gated, normW;
+        XS, HS, YE, yr, gsh, ush, hh, ys, sgv, emb, embh, pkey, pval, gated, normW;
     mtl::Buffer WD, WU, Wqkv, Wz, Wal, Wbe, Wcat, Wout, Wq, Wk, Wv, Wiq, Wik, Wr, Wsg, Wshg, Wshu, Wshd, Wpk, Wpv;
     mtl::Buffer mixr;   // Gyro: the rotated gate/up input rows [MT][N]
 };
@@ -5799,7 +5792,7 @@ bool Window::prompt_gemm_init(std::string& err) {
         // Phase D: PLE layer-0 epilogue scratch (runs after layer 0 MoE finishes, before layer 1 starts)
         if (ple_on_) {
             cur = ph_base;
-            p.keyn = F32(MT * G_HCD); p.qn = F32(MT * G_HCD); p.gated = F32(MT * G_HCD);
+            p.gated = F32(MT * G_HCD);
             if (cur > ph_end) ph_end = cur;
         }
         cur = ph_end;
@@ -6230,13 +6223,10 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                                                   mtl::Arg::B(p.YE), mtl::Arg::V(a)}, HC, T, 256);
             struct PleArgs { uint32_t n_embd, hc; float eps; } pl{N, HC, strata::kernels::NG_RMS_EPS};
             auto off = [&](const char* n) { return TN(n).offset; };
-            D(P(lple_, "ple_gnorm", {}, "ple_gnorm"), {mtl::Arg::B(p.pkey), mtl::Arg::B(W_, off("blk.1.ple_norm_key.weight")),
-                                                      mtl::Arg::B(p.keyn), mtl::Arg::V(pl)}, HC, T, 256);
-            nb_ = true;
-            D(P(lple_, "ple_gnorm", {}, "ple_gnorm"), {mtl::Arg::B(p.R), mtl::Arg::B(W_, off("blk.1.ple_norm_query.weight")),
-                                                      mtl::Arg::B(p.qn), mtl::Arg::V(pl)}, HC, T, 256);
-            D(P(lple_, "ple_gate_norm", {}, "ple_gate_norm"),
-              {mtl::Arg::B(p.keyn), mtl::Arg::B(p.qn), mtl::Arg::B(p.pval), mtl::Arg::B(W_, off("blk.1.ple_norm_conv.weight")),
+            D(P(lple_, "ple_fused_gate_norm", {}, "ple_fused_gate_norm"),
+              {mtl::Arg::B(p.pkey), mtl::Arg::B(W_, off("blk.1.ple_norm_key.weight")),
+               mtl::Arg::B(p.R), mtl::Arg::B(W_, off("blk.1.ple_norm_query.weight")),
+               mtl::Arg::B(p.pval), mtl::Arg::B(W_, off("blk.1.ple_norm_conv.weight")),
                mtl::Arg::B(p.gated), mtl::Arg::B(p.normW), mtl::Arg::V(pl)}, HC, T, 256);
             D(P(lple_, "ple_conv_add", {}, "ple_conv_add"),
               {mtl::Arg::B(pleHist_), mtl::Arg::B(p.normW), kw_arg(), mtl::Arg::B(p.gated),

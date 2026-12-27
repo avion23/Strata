@@ -30,6 +30,16 @@ static inline float tg_sum(float v, threadgroup float* part, ushort sg, ushort l
     return t;
 }
 
+static inline float2 tg_sum2(float2 v, threadgroup float2* part, ushort sg, ushort lane) {
+    v = float2(simd_sum(v.x), simd_sum(v.y));
+    if (lane == 0) part[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float2 t = float2(0.0f);
+    for (int i = 0; i < 8; ++i) t += part[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return t;
+}
+
 // grid (hc, T), 256 threads: y[t][c] = grouped_norm(x[t][c]) with w[c]
 kernel void ple_gnorm(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]], device float* y [[buffer(2)]],
                       constant PleArgs& a [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]],
@@ -70,6 +80,55 @@ kernel void ple_gate_norm(device const float* key [[buffer(0)]], device const fl
     const float mean = tg_sum(ss, part, sg, lane) / float(n);
     const float scale = 1.0f / sqrt(mean + a.eps);
     for (uint d = tid; d < n; d += 256) norm_w[row + d] = gated[row + d] * scale * w_conv[c * n + d];
+}
+
+// grid (hc, T), 256 threads: fuses ple_gnorm(pkey) + ple_gnorm(R) + ple_gate_norm with 0-ULP bitwise parity,
+// low register pressure (full core occupancy at T=2048), and zero keyn/qn scratch buffers.
+kernel void ple_fused_gate_norm(device const float* pkey [[buffer(0)]], device const float* w_key [[buffer(1)]],
+                                device const float* R [[buffer(2)]], device const float* w_query [[buffer(3)]],
+                                device const float* value [[buffer(4)]], device const float* w_conv [[buffer(5)]],
+                                device float* gated [[buffer(6)]], device float* norm_w [[buffer(7)]],
+                                constant PleArgs& a [[buffer(8)]], uint3 tg [[threadgroup_position_in_grid]],
+                                ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
+                                ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float2 part2[8];
+    threadgroup float* part = (threadgroup float*)part2;
+    const uint c = tg.x, t = tg.y, n = a.n_embd, row = (t * a.hc + c) * n;
+    device const float* xc = pkey + row;
+    device const float* rc = R + row;
+    device const float* wk = w_key + c * n;
+    device const float* wq = w_query + c * n;
+    device const float* wc = w_conv + c * n;
+    device const float* vc = value + t * n;
+
+    float ss_k = 0.0f, ss_q = 0.0f;
+    for (uint d = tid; d < n; d += 256u) {
+        const float vk = xc[d], vq = rc[d];
+        ss_k += vk * vk;
+        ss_q += vq * vq;
+    }
+    const float2 sums = tg_sum2(float2(ss_k, ss_q), part2, sg, lane);
+    const float fn = float(n);
+    const float scale_k = 1.0f / sqrt(sums.x / fn + a.eps);
+    const float scale_q = 1.0f / sqrt(sums.y / fn + a.eps);
+    float acc = 0.0f;
+    for (uint d = tid; d < n; d += 256u) {
+        const float kv = xc[d] * scale_k * wk[d];
+        const float qv = rc[d] * scale_q * wq[d];
+        acc += kv * qv;
+    }
+    const float s = tg_sum(acc, part, sg, lane) * (1.0f / sqrt(fn));
+    const float mag = sqrt(max(fabs(s), 1e-6f));
+    const float sgn = s > 0.0f ? 1.0f : (s < 0.0f ? -1.0f : 0.0f);
+    const float gate = 1.0f / (1.0f + exp(-(sgn * mag)));
+    float ss = 0.0f;
+    for (uint d = tid; d < n; d += 256u) {
+        const float g = vc[d] * gate;
+        gated[row + d] = g;
+        ss += g * g;
+    }
+    const float scale = 1.0f / sqrt(tg_sum(ss, part, sg, lane) / fn + a.eps);
+    for (uint d = tid; d < n; d += 256u) norm_w[row + d] = (vc[d] * gate) * scale * wc[d];
 }
 
 // grid (hc * n_embd / 256, T), 256 threads: the conv over [history | the window's rows], SiLU, and the residual
