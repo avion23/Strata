@@ -24,6 +24,7 @@ struct M5MaxCfg {
 
     // Detected hardware properties
     std::string device_name;
+    bool is_apple9 = false;
     bool is_apple10 = false;
     bool has_metal4 = false;
     int gpu_cores = 0;
@@ -57,18 +58,27 @@ struct M5MaxCfg {
         return v && v[0] == '1' && v[1] == '\0';
     }
 
-    static bool hardware_matches(const std::string& name, bool apple10, bool metal4, int cores, uint64_t phys_bytes) {
-        if (name.find("Apple M5 Max") == std::string::npos) return false;
-        if (!apple10 || !metal4) return false;
+    static bool hardware_matches(const std::string& name, bool apple10, bool metal4, int cores, uint64_t phys_bytes,
+                                 bool apple9 = false) {
+        const bool named_max = name.find("Apple M5 Max") != std::string::npos ||
+                               name.find("Apple M5 Ultra") != std::string::npos ||
+                               name.find("Apple M4 Max") != std::string::npos ||
+                               name.find("Apple M4 Ultra") != std::string::npos ||
+                               name.find("Apple M3 Max") != std::string::npos ||
+                               name.find("Apple M3 Ultra") != std::string::npos;
+        if (!named_max) return false;
+        if (!(apple10 || apple9) || !metal4) return false;
         if (cores > 0 && cores < 32) return false;
         if (phys_bytes < (64ull << 30)) return false;
         return true;
     }
 
     static M5MaxCfg probe(const std::string& name, bool apple10, bool metal4, int cores, uint64_t phys_bytes,
-                          bool req_override = false, bool exact_override = false, bool use_overrides = false) {
+                          bool req_override = false, bool exact_override = false, bool use_overrides = false,
+                          bool apple9 = false) {
         M5MaxCfg c;
         c.device_name = name;
+        c.is_apple9 = apple9 || apple10;
         c.is_apple10 = apple10;
         c.has_metal4 = metal4;
         c.gpu_cores = cores;
@@ -76,11 +86,11 @@ struct M5MaxCfg {
         c.requested = use_overrides ? req_override : env_on("STRATA_INK_M5MAX");
         if (!c.requested) return c;
 
-        if (!hardware_matches(name, apple10, metal4, cores, phys_bytes)) {
+        if (!hardware_matches(name, apple10, metal4, cores, phys_bytes, c.is_apple9)) {
             c.refused = true;
             std::fprintf(stderr,
-                         "[ink_metal] STRATA_INK_M5MAX=1 refused: device '%s' (apple10=%d, metal4=%d, cores=%d, mem=%.0f GiB) is not Apple M5 Max (>=64 GiB); running baseline path\n",
-                         name.c_str(), (int)apple10, (int)metal4, cores, phys_bytes / (1024.0 * 1024.0 * 1024.0));
+                         "[ink_metal] STRATA_INK_M5MAX=1 refused: device '%s' (apple9=%d, apple10=%d, metal4=%d, cores=%d, mem=%.0f GiB) is not Apple M3/M4/M5 Max/Ultra (>=32 cores, >=64 GiB, Metal 4); running baseline path\n",
+                         name.c_str(), (int)c.is_apple9, (int)apple10, (int)metal4, cores, phys_bytes / (1024.0 * 1024.0 * 1024.0));
             return c;
         }
 
@@ -109,9 +119,10 @@ struct M5MaxCfg {
         c.prefill_cap_with_decoders = c.exact ? 0 : 1024;
         c.exact_verify_m1_match = c.exact;
 
-        // Lossy optimizations (FAST only)
+        // Lossy optimizations (FAST only; INT8 matmul2d requires Apple10 NAX, while Apple9 uses FP16 matmul2d trunk)
         if (!c.exact) {
-            c.use_i8_trunk = !(std::getenv("STRATA_INK_M5MAX_I8_TRUNK") && std::getenv("STRATA_INK_M5MAX_I8_TRUNK")[0] == '0');
+            c.use_i8_trunk = c.is_apple10 &&
+                             !(std::getenv("STRATA_INK_M5MAX_I8_TRUNK") && std::getenv("STRATA_INK_M5MAX_I8_TRUNK")[0] == '0');
             c.use_fp8_kv = !(std::getenv("STRATA_INK_M5MAX_FP8_KV") && std::getenv("STRATA_INK_M5MAX_FP8_KV")[0] == '0');
             c.mpp_moe_min_m = 10;
             c.use_moe_tm8 = false;
@@ -126,7 +137,7 @@ struct M5MaxCfg {
 
     static M5MaxCfg detect(const mtl::Context& cx) {
         return probe(cx.device_name(), cx.has_family_apple(10), cx.supports_metal4(),
-                     cx.gpu_core_count(), cx.physical_memory_bytes());
+                     cx.gpu_core_count(), cx.physical_memory_bytes(), false, false, false, cx.has_family_apple(9));
     }
 };
 

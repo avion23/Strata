@@ -65,7 +65,8 @@ bool InkMetalRunner::compile_shaders(const std::string& kernel_dir, std::string&
         std::string msrc = find_emb("ink_metal_mpp.metal");
         if (!msrc.empty()) {
             std::string mwhy;
-            lib_mpp = cx->compile_try({}, iq_src + msrc, false, &mwhy);
+            const std::string i8_def = cx->has_family_apple(10) ? "#define INK_MPP_HAS_I8_MM 1\n" : "";
+            lib_mpp = cx->compile_try({}, i8_def + iq_src + msrc, false, &mwhy);
             if (lib_mpp < 0) fprintf(stderr, "[ink_metal] Metal 4 MPP optional compile skipped: %s\n", mwhy.c_str());
         }
     }
@@ -99,7 +100,8 @@ bool InkMetalRunner::compile_shaders(const std::string& kernel_dir, std::string&
         std::string iq = kernel_dir.empty() ? "ink_metal_iq_grids.metal" : (kernel_dir + "/ink_metal_iq_grids.metal");
         std::string mp = kernel_dir.empty() ? "ink_metal_mpp.metal" : (kernel_dir + "/ink_metal_mpp.metal");
         std::string mwhy;
-        lib_mpp = cx->compile_try({iq, mp}, "", false, &mwhy);
+        const std::string i8_def = cx->has_family_apple(10) ? "#define INK_MPP_HAS_I8_MM 1\n" : "";
+        lib_mpp = cx->compile_try({iq, mp}, i8_def, false, &mwhy);
         if (lib_mpp < 0) fprintf(stderr, "[ink_metal] Metal 4 MPP optional compile skipped: %s\n", mwhy.c_str());
     }
     return true;
