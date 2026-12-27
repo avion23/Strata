@@ -356,8 +356,9 @@ kernel void dspark_add_bias(
 // 10. Combine base_logits[slot_i, v] + bias_logits[v], apply softcap(30.0), and pick deterministic first-max argmax!
 //     Two-stage reduction: stage 1 (256 TGs x 256 threads) finds per-TG max; stage 2 (1 TG x 256 threads) writes tok_chain[slot_i]!
 static inline uint dsp_ord_key_f32(float f) {
-    const uint u = as_type<uint>(f);
+    uint u = as_type<uint>(f);
     if ((u & 0x7fffffffu) > 0x7f800000u) return 0u; // all NaNs -> 0u (< -Inf 0x007fffffu)
+    if (u == 0x80000000u) u = 0u; // normalize -0.0f to +0.0f so zero ties pick the lowest index
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 static inline ulong dsp_pack_argmax(float f, uint idx) {
