@@ -27,6 +27,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <exception>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -1229,7 +1230,7 @@ struct GlimmerEngine::Impl {
             prof_t0 = now_sec();
         }
         auto prof_finish = [&]() {
-            if (!do_prof) return;
+            if (!do_prof || std::uncaught_exceptions() != 0) return;
             ctx.commit_and_wait();
             const double dt_ms = (now_sec() - prof_t0) * 1000.0;
             const double gb = (static_cast<double>(W.row_bytes) * static_cast<double>(W.n_out)) / 1e9;
@@ -1237,6 +1238,7 @@ struct GlimmerEngine::Impl {
             auto& q = prof_qt[W.qtype];   q.ms += dt_ms; q.gb += gb; q.calls += 1;
             ctx.begin_cmd();
         };
+        struct ProfScope { decltype(prof_finish)& fn; ~ProfScope() noexcept(false) { fn(); } } prof_scope{prof_finish};
         MatArgs a{};
         a.n_in = static_cast<uint32_t>(W.n_in);
         a.n_out = static_cast<uint32_t>(W.n_out);
@@ -1258,7 +1260,6 @@ struct GlimmerEngine::Impl {
                 [enc setBytes:&a length:sizeof(a) atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(W.n_out >> 4), 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                prof_finish();
                 return;
             }
             const int T_pad = (T + 31) & ~31;
@@ -1301,7 +1302,6 @@ struct GlimmerEngine::Impl {
                     MPSMatrixMultiplication* mm = get_mps_mm(T, cn, W.n_in);
                     [mm encodeToCommandBuffer:ctx.command_buffer() leftMatrix:mX rightMatrix:mW resultMatrix:mY];
                 }
-                prof_finish();
                 return;
             }
             const int bn = (T <= 8) ? 8 : 16;
@@ -1349,7 +1349,6 @@ struct GlimmerEngine::Impl {
                 [enc dispatchThreadgroups:MTLSizeMake((total_out + 255u) / 256u, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
-            prof_finish();
             return;
         }
 
@@ -1465,7 +1464,6 @@ struct GlimmerEngine::Impl {
             const NSUInteger gy = static_cast<NSUInteger>((T + bn - 1) / bn);
             [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         }
-        prof_finish();
     }
 
     void enc_swiglu_pair_gemv(const MetalMat& Wg, const MetalMat& Wu,
