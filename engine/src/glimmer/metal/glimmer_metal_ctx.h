@@ -8,8 +8,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #ifdef __OBJC__
@@ -49,9 +51,10 @@ public:
     const MetalDeviceCaps& caps() const noexcept { return caps_; }
 
     // Allocate a zero-copy UMA shared Metal buffer (owned by this ctx until free_buf or ~MetalCtx).
+    MetalBuf try_alloc_shared(size_t bytes, bool zero_init = false) noexcept;
     MetalBuf alloc_shared(size_t bytes, bool zero_init = false);
     MetalBuf upload_shared(const void* src, size_t bytes);
-    void free_buf(MetalBuf& buf);
+    void free_buf(MetalBuf& buf) noexcept;
     size_t total_allocated_bytes() const noexcept { return total_alloc_bytes_; }
     const MetalBuf& iq_tables_buf() const noexcept { return iq_tables_buf_; }
 
@@ -85,10 +88,35 @@ public:
 
 private:
     struct Impl;
-    Impl* impl_ = nullptr;
+    std::unique_ptr<Impl> impl_;
     MetalDeviceCaps caps_;
     MetalBuf iq_tables_buf_;
     size_t total_alloc_bytes_ = 0;
+};
+
+class ScopedMetalBuf {
+public:
+    ScopedMetalBuf() noexcept = default;
+    ScopedMetalBuf(MetalCtx& ctx, MetalBuf b) noexcept : ctx_(&ctx), buf_(b) {}
+    ~ScopedMetalBuf() noexcept { if (ctx_ && buf_.valid()) ctx_->free_buf(buf_); }
+    ScopedMetalBuf(const ScopedMetalBuf&) = delete;
+    ScopedMetalBuf& operator=(const ScopedMetalBuf&) = delete;
+    ScopedMetalBuf(ScopedMetalBuf&& o) noexcept
+        : ctx_(std::exchange(o.ctx_, nullptr)), buf_(std::exchange(o.buf_, MetalBuf{})) {}
+    ScopedMetalBuf& operator=(ScopedMetalBuf&& o) noexcept {
+        if (this != &o) {
+            if (ctx_ && buf_.valid()) ctx_->free_buf(buf_);
+            ctx_ = std::exchange(o.ctx_, nullptr);
+            buf_ = std::exchange(o.buf_, MetalBuf{});
+        }
+        return *this;
+    }
+    bool valid() const noexcept { return buf_.valid(); }
+    const MetalBuf& get() const noexcept { return buf_; }
+    MetalBuf release() noexcept { return std::exchange(buf_, MetalBuf{}); }
+private:
+    MetalCtx* ctx_ = nullptr;
+    MetalBuf buf_{};
 };
 
 } // namespace strata::glimmer::metal

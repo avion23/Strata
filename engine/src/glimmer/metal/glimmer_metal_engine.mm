@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -233,6 +234,7 @@ struct SelectorArgs {
 
 struct MetalMat {
     MetalBuf buf;
+    std::string gguf_name;
     int qtype = 0;
     int n_in = 0;
     int n_out = 0;
@@ -397,13 +399,15 @@ MetalMat load_mat_metal(MetalCtx& ctx, const GgufReader& gm, const std::string& 
     const size_t rb = qtype_row_bytes(ti->qtype, n_in);
     const size_t total_bytes = rb * static_cast<size_t>(n_out);
     MetalMat m;
+    m.gguf_name = name;
     m.qtype = ti->qtype;
     m.n_in = n_in;
     m.n_out = n_out;
     m.row_bytes = static_cast<uint32_t>(rb);
     if (ti->qtype == 40) m.nvfp4_scale = probe_nvfp4_scale_gguf(gm, name);
-    m.buf = ctx.alloc_shared(total_bytes, false);
-    gm.read_tensor_slice(shard_idx, *ti, 0, m.buf.cpu_ptr, total_bytes);
+    ScopedMetalBuf buf(ctx, ctx.alloc_shared(total_bytes, false));
+    gm.read_tensor_slice(shard_idx, *ti, 0, buf.get().cpu_ptr, total_bytes);
+    m.buf = buf.release();
     return m;
 }
 
@@ -417,23 +421,23 @@ MetalBuf load_selector_bf16_metal(MetalCtx& ctx, const GgufReader& gm, const std
         throw std::runtime_error("Unexpected selector shape for " + name);
     }
     const size_t bf16_bytes = static_cast<size_t>(expected_in) * static_cast<size_t>(expected_out) * sizeof(uint16_t);
-    MetalBuf out = ctx.alloc_shared(bf16_bytes, false);
+    ScopedMetalBuf out(ctx, ctx.alloc_shared(bf16_bytes, false));
     if (ti->qtype == 30) {
-        gm.read_tensor_slice(shard_idx, *ti, 0, out.cpu_ptr, bf16_bytes);
-        return out;
+        gm.read_tensor_slice(shard_idx, *ti, 0, out.get().cpu_ptr, bf16_bytes);
+        return out.release();
     }
     std::vector<uint8_t> raw;
     gm.read_tensor_bytes(name, raw);
     const size_t rb = qtype_row_bytes(ti->qtype, expected_in);
     std::vector<float> row_f32(static_cast<size_t>(expected_in));
-    uint16_t* dst = static_cast<uint16_t*>(out.cpu_ptr);
+    uint16_t* dst = static_cast<uint16_t*>(out.get().cpu_ptr);
     for (int r = 0; r < expected_out; ++r) {
         dequant_row(ti->qtype, raw.data() + static_cast<size_t>(r) * rb, row_f32.data(), expected_in);
         for (int c = 0; c < expected_in; ++c) {
             dst[static_cast<size_t>(r) * expected_in + c] = f32_to_bf16_rne(row_f32[c]);
         }
     }
-    return out;
+    return out.release();
 }
 
 enum class LogitMode {
@@ -515,7 +519,7 @@ struct GlimmerEngine::Impl {
     MetalBuf ffn_g_buf, ffn_u_buf;
     MetalBuf x_f16_buf;     // [(max_work_T + 32), max_in_dim] half scratch for k_mm_sg & MPS
     MetalBuf w_f16_buf;     // Reusable FP16 weight scratch (~254 MiB on >=24 GiB UMA) for MPS prefill
-    MetalBuf splitk_buf;    // Reusable Split-K partial sums (~41 MiB on >=24 GiB UMA) for TILE_Q8_16
+    MetalBuf splitk_buf;    // Lazy Split-K partial sums (~20-41 MiB on >=48 GiB UMA) for TILE_Q8_16
     size_t splitk_floats = 0;
     size_t max_w_f16_elems = 0;
     bool use_mps_prefill = false;
@@ -852,22 +856,22 @@ struct GlimmerEngine::Impl {
 
         for (int l = 0; l < cfg.n_layers; ++l) {
             if (cfg.sw_pattern[static_cast<size_t>(l)] != 0) continue; // SWA layers use fixed ring
-            MetalBuf nk = ctx.alloc_shared(new_total, false);
-            MetalBuf nv = ctx.alloc_shared(new_total, false);
+            ScopedMetalBuf nk(ctx, ctx.alloc_shared(new_total, false));
+            ScopedMetalBuf nv(ctx, ctx.alloc_shared(new_total, false));
             for (int s = 0; s < n_batch_slots; ++s) {
                 if (old_slot_bytes > 0) {
-                    std::memcpy(static_cast<uint8_t*>(nk.cpu_ptr) + static_cast<size_t>(s) * new_slot_bytes,
+                    std::memcpy(static_cast<uint8_t*>(nk.get().cpu_ptr) + static_cast<size_t>(s) * new_slot_bytes,
                                 static_cast<const uint8_t*>(cache_k[static_cast<size_t>(l)].cpu_ptr) + static_cast<size_t>(s) * old_slot_bytes,
                                 old_slot_bytes);
-                    std::memcpy(static_cast<uint8_t*>(nv.cpu_ptr) + static_cast<size_t>(s) * new_slot_bytes,
+                    std::memcpy(static_cast<uint8_t*>(nv.get().cpu_ptr) + static_cast<size_t>(s) * new_slot_bytes,
                                 static_cast<const uint8_t*>(cache_v[static_cast<size_t>(l)].cpu_ptr) + static_cast<size_t>(s) * old_slot_bytes,
                                 old_slot_bytes);
                 }
             }
             ctx.free_buf(cache_k[static_cast<size_t>(l)]);
             ctx.free_buf(cache_v[static_cast<size_t>(l)]);
-            cache_k[static_cast<size_t>(l)] = nk;
-            cache_v[static_cast<size_t>(l)] = nv;
+            cache_k[static_cast<size_t>(l)] = nk.release();
+            cache_v[static_cast<size_t>(l)] = nv.release();
         }
         global_kv_alloc_cap = new_cap;
         rt_info.vram_bytes[0] = ctx.total_allocated_bytes();
@@ -896,14 +900,11 @@ struct GlimmerEngine::Impl {
         const size_t max_in_dim = std::max(I, df_cfg.enabled ? (df_cfg.target_layers.size() * H) : H);
         x_f16_buf = ctx.alloc_shared((T + 32u) * max_in_dim * sizeof(uint16_t));
 
-        // Gate 254 MiB FP16 weight dequant scratch + 41 MiB Split-K scratch on >= 24 GiB UMA Macs
+        // Gate 254 MiB FP16 weight dequant scratch on >= 24 GiB UMA Macs; splitk_buf is lazy-allocated in repack_iq_weights_on_gpu()
         if (ctx.caps().phys_mem_bytes >= (24ULL << 30)) {
             max_w_f16_elems = H * I; // 6656 * 19968 = 132,907,008 halves (~253.5 MiB)
             w_f16_buf = ctx.alloc_shared(max_w_f16_elems * sizeof(uint16_t));
             use_mps_prefill = w_f16_buf.valid();
-            splitk_floats = 8u * 16u * std::max(I, H) * 2u; // covers 8x16x19968 (~20 MiB) & 4x32x19968
-            splitk_buf = ctx.alloc_shared(splitk_floats * sizeof(float));
-            if (!splitk_buf.valid()) splitk_floats = 0;
         }
 
         const size_t sp_rows = static_cast<size_t>(std::max(64, n_batch_slots));
@@ -957,15 +958,15 @@ struct GlimmerEngine::Impl {
             bool is_tile = false;
         };
         std::vector<Cand> cands;
-        auto consider = [&](MetalMat& m, const std::string& name, int cat_prio) {
-            if (!m.buf.valid() || m.n_in <= 0 || m.n_out <= 0) return;
+        auto consider = [&](MetalMat& m, int cat_prio) {
+            if (!m.buf.valid() || m.n_in <= 0 || m.n_out <= 0 || m.gguf_name.empty()) return;
             const size_t orig_b = static_cast<size_t>(m.row_bytes) * static_cast<size_t>(m.n_out);
             if (prefer_tile_q816 && metal_supports_tile_q816(m.qtype) &&
                 (m.n_in & 63) == 0 && (m.n_out & 15) == 0) {
                 const uint32_t rb = metal_tile_q816_row_bytes(m.n_in);
                 const size_t nb = static_cast<size_t>(rb) * static_cast<size_t>(m.n_out);
                 const size_t delta = (nb > orig_b) ? (nb - orig_b) : 0u;
-                cands.push_back(Cand{&m, name, 54, rb, nb, delta, cat_prio + metal_iq_repack_prio(m.qtype), true});
+                cands.push_back(Cand{&m, m.gguf_name, 54, rb, nb, delta, cat_prio + metal_iq_repack_prio(m.qtype), true});
                 return;
             }
             if ((m.n_in & 255) != 0) return;
@@ -975,22 +976,21 @@ struct GlimmerEngine::Impl {
             if (rb == 0) return;
             const size_t nb = static_cast<size_t>(rb) * static_cast<size_t>(m.n_out);
             const size_t delta = (nb > orig_b) ? (nb - orig_b) : 0u;
-            cands.push_back(Cand{&m, name, dst_qt, rb, nb, delta, cat_prio + metal_iq_repack_prio(m.qtype), false});
+            cands.push_back(Cand{&m, m.gguf_name, dst_qt, rb, nb, delta, cat_prio + metal_iq_repack_prio(m.qtype), false});
         };
 
         for (int l = 0; l < cfg.n_layers; ++l) {
             auto& lw = layers[static_cast<size_t>(l)];
-            const std::string p = "blk." + std::to_string(l) + ".";
-            consider(lw.wffn_down, p + "ffn_down.weight", 1100);
-            consider(lw.wffn_gate, p + "ffn_gate.weight", 1000);
-            consider(lw.wffn_up,   p + "ffn_up.weight",   1000);
-            consider(lw.wq,        p + "attn_q.weight",   250);
-            consider(lw.wgate,     p + "attn_gate.weight", 250);
-            consider(lw.wo,        p + "attn_output.weight", 250);
-            consider(lw.wk,        p + "attn_k.weight",   220);
-            consider(lw.wv,        p + "attn_v.weight",   220);
+            consider(lw.wffn_down, 1100);
+            consider(lw.wffn_gate, 1000);
+            consider(lw.wffn_up,   1000);
+            consider(lw.wq,        250);
+            consider(lw.wgate,     250);
+            consider(lw.wo,        250);
+            consider(lw.wk,        220);
+            consider(lw.wv,        220);
         }
-        consider(output_weight, "output.weight", 100);
+        consider(output_weight, 100);
         if (cands.empty()) return;
 
         std::stable_sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
@@ -998,7 +998,11 @@ struct GlimmerEngine::Impl {
         });
 
         const size_t max_ws = static_cast<size_t>(static_cast<double>(ctx.caps().rec_working_set_bytes) * 0.78);
-        size_t budget = (max_ws > ctx.total_allocated_bytes()) ? (max_ws - ctx.total_allocated_bytes()) : 0u;
+        const size_t splitk_need_floats = prefer_tile_q816 ? (8u * 16u * std::max<size_t>(cfg.n_ff, cfg.n_embd) * 2u) : 0u;
+        const size_t splitk_need_bytes = splitk_need_floats * sizeof(float);
+        size_t budget = (max_ws > ctx.total_allocated_bytes() + splitk_need_bytes)
+                            ? (max_ws - ctx.total_allocated_bytes() - splitk_need_bytes)
+                            : 0u;
         const double t0 = now_sec();
 
         struct PendingSwap {
@@ -1051,7 +1055,7 @@ struct GlimmerEngine::Impl {
             }
             if (c.delta_bytes > budget) continue;
             if (batch.empty()) ctx.begin_cmd();
-            MetalBuf dst = ctx.alloc_shared(c.new_bytes, false);
+            MetalBuf dst = ctx.try_alloc_shared(c.new_bytes, false);
             if (!dst.valid()) {
                 flush_batch();
                 break;
@@ -1086,6 +1090,10 @@ struct GlimmerEngine::Impl {
             if (batch.size() >= 16u) flush_batch();
         }
         flush_batch();
+        if (total_tiled > 0 && !splitk_buf.valid() && splitk_need_floats > 0u) {
+            splitk_buf = ctx.try_alloc_shared(splitk_need_bytes, false);
+            splitk_floats = splitk_buf.valid() ? splitk_need_floats : 0u;
+        }
 
         const double dt = now_sec() - t0;
         std::fprintf(stderr,
@@ -1107,11 +1115,15 @@ struct GlimmerEngine::Impl {
                 size_t shard_idx = 0;
                 const GgufTensorInfo* ti = gm.find_tensor(it->tensor_name, &shard_idx);
                 if (!ti) continue;
-                MetalBuf compact = ctx.alloc_shared(it->orig_bytes, false);
-                if (!compact.valid()) break;
-                gm.read_tensor_slice(shard_idx, *ti, 0, compact.cpu_ptr, it->orig_bytes);
+                ScopedMetalBuf compact(ctx, ctx.try_alloc_shared(it->orig_bytes, false));
+                if (!compact.valid()) continue;
+                try {
+                    gm.read_tensor_slice(shard_idx, *ti, 0, compact.get().cpu_ptr, it->orig_bytes);
+                } catch (...) {
+                    continue;
+                }
                 ctx.free_buf(it->mat->buf);
-                it->mat->buf = compact;
+                it->mat->buf = compact.release();
                 it->mat->qtype = it->orig_qtype;
                 it->mat->row_bytes = it->orig_row_bytes;
                 if (it->repacked_bytes > it->orig_bytes) freed += (it->repacked_bytes - it->orig_bytes);
@@ -1221,22 +1233,35 @@ struct GlimmerEngine::Impl {
     void enc_project(const MetalMat& W, const MetalBuf& X, size_t x_byte_off,
                      const MetalBuf& Y, size_t y_byte_off, int T,
                      bool force_mm = false, bool reuse_x_f16 = false, const char* prof_tag = nullptr) {
-        const bool do_prof = prof_ops && !prof_ops_done && prof_tag != nullptr && T >= 8 && T <= 64;
-        double prof_t0 = 0.0;
-        if (do_prof) {
-            ctx.commit_and_wait();
-            ctx.begin_cmd();
-            prof_t0 = now_sec();
-        }
-        auto prof_finish = [&]() {
-            if (!do_prof) return;
-            ctx.commit_and_wait();
-            const double dt_ms = (now_sec() - prof_t0) * 1000.0;
-            const double gb = (static_cast<double>(W.row_bytes) * static_cast<double>(W.n_out)) / 1e9;
-            auto& c = prof_cat[prof_tag]; c.ms += dt_ms; c.gb += gb; c.calls += 1;
-            auto& q = prof_qt[W.qtype];   q.ms += dt_ms; q.gb += gb; q.calls += 1;
-            ctx.begin_cmd();
-        };
+        struct ProfGuard {
+            Impl& self;
+            const char* tag;
+            int qtype;
+            double gb = 0.0, t0 = 0.0;
+            int uncaught_entry = 0;
+            bool active = false;
+
+            ProfGuard(Impl& s, bool en, const char* tg, const MetalMat& mat)
+                : self(s), tag(tg), qtype(mat.qtype),
+                  gb((static_cast<double>(mat.row_bytes) * static_cast<double>(mat.n_out)) / 1e9) {
+                if (!en) return;
+                self.ctx.commit_and_wait();
+                self.ctx.begin_cmd();
+                t0 = now_sec();
+                uncaught_entry = std::uncaught_exceptions();
+                active = true;
+            }
+            ProfGuard(const ProfGuard&) = delete;
+            ProfGuard& operator=(const ProfGuard&) = delete;
+            ~ProfGuard() noexcept(false) {
+                if (!active || std::uncaught_exceptions() != uncaught_entry) return;
+                self.ctx.commit_and_wait();
+                const double dt_ms = (now_sec() - t0) * 1000.0;
+                auto& c = self.prof_cat[tag]; c.ms += dt_ms; c.gb += gb; c.calls += 1;
+                auto& q = self.prof_qt[qtype];  q.ms += dt_ms; q.gb += gb; q.calls += 1;
+                self.ctx.begin_cmd();
+            }
+        } prof(*this, prof_ops && !prof_ops_done && prof_tag != nullptr && T >= 8 && T <= 64, prof_tag, W);
         MatArgs a{};
         a.n_in = static_cast<uint32_t>(W.n_in);
         a.n_out = static_cast<uint32_t>(W.n_out);
@@ -1258,7 +1283,6 @@ struct GlimmerEngine::Impl {
                 [enc setBytes:&a length:sizeof(a) atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(W.n_out >> 4), 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                prof_finish();
                 return;
             }
             const int T_pad = (T + 31) & ~31;
@@ -1301,7 +1325,6 @@ struct GlimmerEngine::Impl {
                     MPSMatrixMultiplication* mm = get_mps_mm(T, cn, W.n_in);
                     [mm encodeToCommandBuffer:ctx.command_buffer() leftMatrix:mX rightMatrix:mW resultMatrix:mY];
                 }
-                prof_finish();
                 return;
             }
             const int bn = (T <= 8) ? 8 : 16;
@@ -1349,7 +1372,6 @@ struct GlimmerEngine::Impl {
                 [enc dispatchThreadgroups:MTLSizeMake((total_out + 255u) / 256u, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
-            prof_finish();
             return;
         }
 
@@ -1465,7 +1487,6 @@ struct GlimmerEngine::Impl {
             const NSUInteger gy = static_cast<NSUInteger>((T + bn - 1) / bn);
             [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         }
-        prof_finish();
     }
 
     void enc_swiglu_pair_gemv(const MetalMat& Wg, const MetalMat& Wu,
