@@ -12,7 +12,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <mach/mach.h>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace gpu = strata::gpu;
@@ -37,6 +39,13 @@ static int g_fail = 0;
 
 static double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static size_t current_rss_bytes() {
+    mach_task_basic_info info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return 0;
+    return (size_t)info.resident_size;
 }
 
 int main() {
@@ -150,6 +159,31 @@ int main() {
             g.wait_ms(5000);
             std::printf("4. 1000-dispatch window: replay (encode+commit) %.3f ms, until complete %.3f ms\n", t1 - t0, now_ms() - t0);
         }
+    }
+
+    // ---- 5. background std::thread (no Cocoa autorelease pool): 2,000 dispatch+blit+sync iterations must stay flat in RSS
+    {
+        size_t rss_before = 0, rss_after = 0;
+        std::thread([&] {
+            Axpy w{(uint64_t) dx, (uint64_t) dy, 0.0f, 256};
+            // warm 32 steps so allocator pools stabilize before measuring
+            for (int k = 0; k < 32; ++k) {
+                gpu::metal::dispatch(s, p_axpy, &w, sizeof w, gpu::metal::Grid{1, 1, 1}, threads);
+                gpu::memcpy_async(dy, dx, 256 * 4, gpu::kDeviceToDevice, s);
+                gpu::stream_synchronize(s);
+            }
+            rss_before = current_rss_bytes();
+            for (int k = 0; k < 2000; ++k) {
+                gpu::metal::dispatch(s, p_axpy, &w, sizeof w, gpu::metal::Grid{1, 1, 1}, threads);
+                gpu::memcpy_async(dy, dx, 256 * 4, gpu::kDeviceToDevice, s);
+                gpu::stream_synchronize(s);
+            }
+            rss_after = current_rss_bytes();
+        }).join();
+        const double delta_mib = (rss_after > rss_before ? (double)(rss_after - rss_before) : 0.0) / (1024.0 * 1024.0);
+        CHECK(delta_mib < 4.0, "step 5: background thread RSS grew by %.2f MiB (limit 4.00 MiB)", delta_mib);
+        std::printf("5. background thread 2000 dispatch+blit+sync RSS delta: %.2f MiB (%s)\n",
+                    delta_mib, delta_mib < 4.0 ? "OK" : "FAIL");
     }
     const auto st = gpu::metal::stats();
     std::printf("stats: %llu dispatches, %llu command buffers, %llu blits, %llu host syncs\n", (unsigned long long) st.dispatches,
