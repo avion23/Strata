@@ -29,7 +29,8 @@
 
 namespace ink_metal {
 
-bool InkMetalRunner::compile_shaders(const std::string& kernel_dir, std::string& err) {
+bool InkMetalRunner::compile_shaders(const std::string& kernel_dir, std::string& err,
+                                     bool need_dspark, bool need_dflash2, bool need_vision) {
 #ifdef INK_EMBED_KERNELS
     auto find_emb = [](const char* fname) -> std::string {
         for (const auto& f : hy4_emb_files) {
@@ -50,15 +51,25 @@ bool InkMetalRunner::compile_shaders(const std::string& kernel_dir, std::string&
     const std::string iq_src = find_emb("ink_metal_iq_grids.metal");
     if (!compile_one("ink_metal_codecs.metal", lib_codecs, iq_src)) return false;
     if (!compile_one("ink_metal_ops.metal", lib_ops)) return false;
-    if (!compile_one("ink_metal_dspark.metal", lib_dspark)) return false;
-    if (!compile_one("ink_metal_vision.metal", lib_vis)) return false;
-    {
+    if (need_dspark) {
+        if (!compile_one("ink_metal_dspark.metal", lib_dspark)) return false;
+    } else {
+        lib_dspark = -1;
+    }
+    if (need_vision) {
+        if (!compile_one("ink_metal_vision.metal", lib_vis)) return false;
+    } else {
+        lib_vis = -1;
+    }
+    if (need_dflash2) {
         std::string d2src = find_emb("ink_metal_dflash2.metal");
         if (!d2src.empty()) {
             std::string dwhy;
             lib_dflash2 = cx->compile_try({}, d2src, false, &dwhy);
             if (lib_dflash2 < 0) fprintf(stderr, "[ink_metal] DFlash 2 optional compile skipped: %s\n", dwhy.c_str());
         }
+    } else {
+        lib_dflash2 = -1;
     }
     lib_mpp = -1;
     if (cx->supports_metal4()) {
@@ -86,13 +97,23 @@ bool InkMetalRunner::compile_shaders(const std::string& kernel_dir, std::string&
         if (lib_codecs < 0) { err = "MSL compile failed (" + cp + "): " + why; return false; }
     }
     if (!compile_file("ink_metal_ops.metal", lib_ops)) return false;
-    if (!compile_file("ink_metal_dspark.metal", lib_dspark)) return false;
-    if (!compile_file("ink_metal_vision.metal", lib_vis)) return false;
-    {
+    if (need_dspark) {
+        if (!compile_file("ink_metal_dspark.metal", lib_dspark)) return false;
+    } else {
+        lib_dspark = -1;
+    }
+    if (need_vision) {
+        if (!compile_file("ink_metal_vision.metal", lib_vis)) return false;
+    } else {
+        lib_vis = -1;
+    }
+    if (need_dflash2) {
         std::string d2p = kernel_dir.empty() ? "ink_metal_dflash2.metal" : (kernel_dir + "/ink_metal_dflash2.metal");
         std::string dwhy;
         lib_dflash2 = cx->compile_try({d2p}, "", false, &dwhy);
         if (lib_dflash2 < 0) fprintf(stderr, "[ink_metal] DFlash 2 optional compile skipped: %s\n", dwhy.c_str());
+    } else {
+        lib_dflash2 = -1;
     }
     lib_mpp = -1;
     if (cx->supports_metal4()) {

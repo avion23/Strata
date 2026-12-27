@@ -324,7 +324,6 @@ INK_MPP_MM(16, 64, 4)
 INK_MPP_MM(32, 64, 4)
 INK_MPP_MM(64, 64, 4)
 INK_MPP_MM(64, 128, 4)
-INK_MPP_MM(128, 64, 4)
 
 // Split concatenated [Q(3072), R(384), Sinks(24), Gate(3072)] (stride=6552) into separate buffers
 // grid (M, 26, 1), 256 threads

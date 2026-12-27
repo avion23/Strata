@@ -306,8 +306,7 @@ kernel void ink_attn_res_mix_norm(
 // 3. Fused Rank-64 tanh Loop Controller + Optional RMSNorm
 //    Step A (ink_ctrl_cat_rms): build cat [M, 4608] = [rms(cur); rms(msg)]
 //    (then ink_linear_f32 computes gate [M, 64] = W_down @ cat)
-//    Step B (ink_ctrl_apply_norm): out[m, d] = ((1 - tanh(W_forget @ gate)) * cur + tanh(W_gain @ gate) * msg)
-//                                  followed optionally by RMSNorm(norm_w)!
+//    Step B (ink_ctrl_fuse_norm): fuse W_gain/W_forget projections with RMSNorm
 // ============================================================================
 kernel void ink_ctrl_cat_rms(
     device const float* cur_buf [[buffer(0)]],
@@ -330,49 +329,6 @@ kernel void ink_ctrl_cat_rms(
     for (uint d = tid; d < INK_D; d += 256) {
         dst[d] = cp[d] * invc;
         dst[INK_D + d] = mp[d] * invm;
-    }
-}
-
-// grid (M, 1, 1), 256 threads
-kernel void ink_ctrl_apply_norm(
-    device const float* cur_buf  [[buffer(0)]],
-    device const float* msg_buf  [[buffer(1)]],
-    device const float* gate_buf [[buffer(2)]],  // [M, 64]
-    device const float* w_gain   [[buffer(3)]],  // [2304, 64]
-    device const float* w_forget [[buffer(4)]],  // [2304, 64]
-    device const float* norm_w   [[buffer(5)]],  // [2304] (applied if do_norm != 0)
-    device float* out_buf        [[buffer(6)]],  // [M, 2304]
-    constant int& do_norm        [[buffer(7)]],
-    uint m   [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float sh[8];
-    threadgroup float g_sh[64];
-    if (tid < 64) g_sh[tid] = gate_buf[(size_t)m * 64 + tid];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    device const float* cp = cur_buf + (size_t)m * INK_D;
-    device const float* mp = msg_buf + (size_t)m * INK_D;
-    device float* dst = out_buf + (size_t)m * INK_D;
-
-    float ss = 0.0f;
-    for (uint d = tid; d < INK_D; d += 256) {
-        device const float4* wg = (device const float4*)(w_gain + (size_t)d * 64);
-        device const float4* wf = (device const float4*)(w_forget + (size_t)d * 64);
-        float sg = 0.0f, sf = 0.0f;
-        for (int r = 0; r < 16; ++r) {
-            const float4 gv = float4(g_sh[4*r], g_sh[4*r+1], g_sh[4*r+2], g_sh[4*r+3]);
-            sg += dot(wg[r], gv);
-            sf += dot(wf[r], gv);
-        }
-        const float g_act = tanh(clamp(sg, -15.0f, 15.0f));
-        const float f_act = tanh(clamp(sf, -15.0f, 15.0f));
-        const float v = (1.0f - f_act) * cp[d] + g_act * mp[d];
-        dst[d] = v;
-        ss += v * v;
-    }
-    if (do_norm) {
-        const float inv = rsqrt(ops_tg_sum(ss, sh, tid, 256) / float(INK_D) + INK_RMS_EPS);
-        for (uint d = tid; d < INK_D; d += 256) dst[d] = dst[d] * inv * norm_w[d];
     }
 }
 

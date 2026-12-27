@@ -133,7 +133,7 @@ struct InkMetalRunner {
     // Metal 4 MPP Neural Accelerator pipelines (active when lib_mpp >= 0)
     mtl::Pipeline p_mpp_f32_to_f16, p_mpp_bf16_to_f16, p_mpp_q8_to_f16, p_mpp_sk_to_f16;
     mtl::Pipeline p_mpp_bf16_to_q8, p_mpp_f32_to_q8, p_mpp_q8_copy, p_mpp_sk_to_q8, p_mpp_quant_x_i8;
-    mtl::Pipeline p_mpp_mm_16_64, p_mpp_mm_32_64, p_mpp_mm_64_64, p_mpp_mm_64_128, p_mpp_mm_128_64;
+    mtl::Pipeline p_mpp_mm_16_64, p_mpp_mm_32_64, p_mpp_mm_64_64, p_mpp_mm_64_128;
     mtl::Pipeline p_mpp_mm_i8_8_64, p_mpp_mm_i8_16_64, p_mpp_mm_i8_32_64, p_mpp_mm_i8_64_64, p_mpp_mm_i8_64_128;
     mtl::Pipeline p_mpp_mv1_i8, p_mpp_mv_i8;
     mtl::Pipeline p_mpp_split_qrsg, p_mpp_split_kv, p_mpp_ctrl_fuse_gf;
@@ -143,7 +143,7 @@ struct InkMetalRunner {
     // [codec: 0=sf4, 1=mx8, 2=gen][bucket: 0=8, 1=16, 2=32, 3=64, 4=128]
     mtl::Pipeline p_mpp_moe_gu_dbuf[3][5], p_mpp_moe_dn_dbuf[3][5];
     mtl::Pipeline p_mpp_moe_combine, p_mpp_prep_qr, p_mpp_relpos_gqa_pf, p_mpp_relpos_gqa_pf_v2;
-    mtl::Pipeline p_moe_gu_sf4_shfl, p_moe_dn_sf4_shfl, p_gguf_row_dot_test;
+    mtl::Pipeline p_moe_gu_sf4_shfl, p_moe_dn_sf4_shfl;
     mtl::Pipeline p_moe_gu_rco[6], p_moe_dn_rco[6];
     uint8_t layer_rco_gu_mask[24]{}, layer_rco_dn_mask[24]{};
     bool layer_all_rco_gu[24]{}, layer_all_rco_dn[24]{};
@@ -167,7 +167,7 @@ struct InkMetalRunner {
     uint32_t layer_dn_mask[24]{};
 
     mtl::Pipeline p_emb_bf16, p_emb_q8;
-    mtl::Pipeline p_attn_res_mix, p_attn_res_mix_norm, p_ctrl_cat, p_ctrl_apply, p_ctrl_gf_64, p_ctrl_fuse_norm, p_rms_norm, p_add;
+    mtl::Pipeline p_attn_res_mix, p_attn_res_mix_norm, p_ctrl_cat, p_ctrl_gf_64, p_ctrl_fuse_norm, p_rms_norm, p_add;
     mtl::Pipeline p_sconv4_multi, p_sconv4_attn_res, p_moe_red8_sconv_add, p_sconv4_pf, p_sconv4_pf_commit;
     mtl::Pipeline p_sconv4_tree, p_sconv4_attn_res_tree, p_sconv4_mlp_add_tree, p_sconv4_tree_commit;
     mtl::Pipeline p_qr_clip_tau, p_kv_store_f16, p_kv_store_tree_f16, p_kv_tree_commit_f16;
@@ -181,9 +181,8 @@ struct InkMetalRunner {
     mtl::Pipeline p_dsp_mix, p_dsp_ctx_kv, p_dsp_ctx_kv_tree, p_dsp_ctx_kv_tree_commit, p_dsp_init_bf16, p_dsp_init_q8;
     mtl::Pipeline p_dsp_qk_rope, p_dsp_attn, p_dsp_swiglu;
     mtl::Pipeline p_dsp_mjoint_bf16, p_dsp_mjoint_q8, p_dsp_mjoint_tree_bf16, p_dsp_mjoint_tree_q8, p_dsp_mrnn, p_dsp_mrnn_tree, p_dsp_add_bias;
-    mtl::Pipeline p_dsp_comb_s1, p_dsp_comb_s2;
-    mtl::Pipeline p_dsp_add_bias7, p_dsp_top512, p_dsp_score512_bf16, p_dsp_score512_q8, p_dsp_score512_sk6, p_dsp_score512_red;
-    mtl::Pipeline p_dsp_build_meff_q8, p_dsp_meff_argmax_q8, p_dsp_meff_top3_q8, p_dsp_top3_red;
+    mtl::Pipeline p_dsp_add_bias7;
+    mtl::Pipeline p_dsp_build_meff_q8, p_dsp_meff_argmax_q8;
     mtl::Pipeline p_dsp_meff_top4_q8, p_dsp_beam4_init_s1, p_dsp_mjoint_beam4_bf16, p_dsp_mjoint_beam4_q8;
     mtl::Pipeline p_dsp_mrnn_beam4, p_dsp_meff_beam4_top2_q8, p_dsp_beam4_select;
     bool use_dspark_meff = false;
@@ -220,7 +219,7 @@ struct InkMetalRunner {
     std::vector<mtl::Buffer> tree_v;
     mtl::Buffer dsp_tree_k[3], dsp_tree_v[3];
     mtl::Buffer b_tree_parent, b_tree_anc_mask, b_tree_path;
-    mtl::Buffer bd_tree_states, bd_tree_top3_i, bd_tree_top3_v, bd_tree_btoks;
+    mtl::Buffer bd_tree_states;
     mtl::Buffer bd_beam_st_in, bd_beam_st_out, bd_beam_lat, bd_beam_joint, bd_beam_rproj;
     mtl::Buffer bd_beam_toks, bd_beam_logp, bd_beam_pidx, bd_beam_pool;
 
@@ -234,7 +233,7 @@ struct InkMetalRunner {
     // Workspace buffers for forward_batch (sized to max_batch)
     mtl::Buffer b_slot_ids, b_pos, b_tok_ids, b_is_img, b_img_emb;
     mtl::Buffer b_active_slots, b_slot_tok_off, b_slot_tok_cnt, b_slot_tok_idx;
-    mtl::Buffer b_cur, b_res, b_blocks;    // b_blocks: [6, max_batch, 2304]
+    mtl::Buffer b_cur, b_blocks;           // b_blocks: [6, max_batch, 2304]
     mtl::Buffer b_prelude;                 // [max_batch, 2304]
     mtl::Buffer b_bank_blk, b_bank_out;    // cross-pass bank: 1 block + layer 17 output
     mtl::Buffer b_msgs;                    // [4, max_batch, 2304]
@@ -245,14 +244,14 @@ struct InkMetalRunner {
     mtl::Buffer b_mlp_in, b_r_logits, b_topk_idx, b_topk_w;
     mtl::Buffer b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_meta, b_moe_tiles;
     mtl::Buffer b_moe_h, b_moe_yp, b_moe_raw, b_moe_out;
-    mtl::Buffer b_h_out, b_h_norm, b_h_gather, b_logits, b_argmax;
+    mtl::Buffer b_h_norm, b_h_gather, b_logits, b_argmax;
     mtl::Buffer b_taps4;                   // [4, max_batch, 2304] for DSpark taps [5, 23, 41, 48]
 
     // DSpark Block-8 scratch buffers (M=8)
-    mtl::Buffer bd_cur, bd_res, bd_h, bd_q, bd_k, bd_v, bd_ao, bd_proj;
+    mtl::Buffer bd_cur, bd_h, bd_q, bd_k, bd_v, bd_ao, bd_proj;
     mtl::Buffer bd_mg, bd_mu, bd_mh, bd_logits, bd_comb;
     mtl::Buffer bd_state, bd_joint, bd_rproj, bd_latent, bd_corr;
-    mtl::Buffer bd_tok_chain, bd_part_val, bd_part_idx, bd_cand_val, bd_cand_idx;
+    mtl::Buffer bd_tok_chain, bd_part_val, bd_part_idx;
     mtl::Buffer bd_meff_sc, bd_meff_q;
 
     // Metal 4 MPP workspace & optional concatenated FP16 / INT8 Q8_ROW trunk cache
@@ -304,7 +303,7 @@ struct InkMetalRunner {
         use_dflash2 = false;
 
         // Compile Metal shader libraries
-        if (!compile_shaders(kernel_dir, err)) return false;
+        if (!compile_shaders(kernel_dir, err, use_dspark, want_df2, !vision_path.empty())) return false;
 
         // Create pipelines
         p_lin_bf16_mv1 = cx->pipeline(lib_codecs, "ink_linear_bf16_mv1");
@@ -340,7 +339,6 @@ struct InkMetalRunner {
         p_moe_dn_sf4    = cx->pipeline(lib_codecs, "ink_moe_dn_sf4");
         p_moe_gu_sf4_shfl = cx->pipeline(lib_codecs, "ink_moe_gu_sf4_shfl");
         p_moe_dn_sf4_shfl = cx->pipeline(lib_codecs, "ink_moe_dn_sf4_shfl");
-        p_gguf_row_dot_test = cx->pipeline(lib_codecs, "ink_gguf_row_dot_test");
         {
             static const char* kRcoNames[6] = {"iq2_xxs", "iq2_xs", "iq1_s", "iq3_s", "iq2_s", "q2_0"};
             for (int ri = 0; ri < 6; ++ri) {
@@ -415,7 +413,6 @@ struct InkMetalRunner {
         p_attn_res_mix        = cx->pipeline(lib_ops, "ink_attn_res_mix");
         p_attn_res_mix_norm   = cx->pipeline(lib_ops, "ink_attn_res_mix_norm");
         p_ctrl_cat            = cx->pipeline(lib_ops, "ink_ctrl_cat_rms");
-        p_ctrl_apply          = cx->pipeline(lib_ops, "ink_ctrl_apply_norm");
         p_ctrl_gf_64          = cx->pipeline(lib_ops, "ink_ctrl_gf_64");
         p_ctrl_fuse_norm      = cx->pipeline(lib_ops, "ink_ctrl_fuse_norm");
         p_rms_norm            = cx->pipeline(lib_ops, "ink_rms_norm");
@@ -457,41 +454,34 @@ struct InkMetalRunner {
         p_softcap             = cx->pipeline(lib_ops, "ink_softcap_f32");
         p_argmax_rows         = cx->pipeline(lib_ops, "ink_argmax_rows");
 
-        p_dsp_mix         = cx->pipeline(lib_dspark, "dspark_mix_taps");
-        p_dsp_ctx_kv      = cx->pipeline(lib_dspark, "dspark_ctx_kv_store");
-        p_dsp_ctx_kv_tree = cx->pipeline(lib_dspark, "dspark_ctx_kv_store_tree");
-        p_dsp_ctx_kv_tree_commit = cx->pipeline(lib_dspark, "dspark_ctx_kv_tree_commit");
-        p_dsp_init_bf16   = cx->pipeline(lib_dspark, "dspark_init_block_bf16");
-        p_dsp_init_q8     = cx->pipeline(lib_dspark, "dspark_init_block_q8row");
-        p_dsp_qk_rope     = cx->pipeline(lib_dspark, "dspark_qk_norm_rope");
-        p_dsp_attn        = cx->pipeline(lib_dspark, "dspark_block_attn");
-        p_dsp_swiglu      = cx->pipeline(lib_dspark, "dspark_swiglu");
-        p_dsp_mjoint_bf16 = cx->pipeline(lib_dspark, "dspark_markov_joint_bf16");
-        p_dsp_mjoint_q8   = cx->pipeline(lib_dspark, "dspark_markov_joint_q8row");
-        p_dsp_mjoint_tree_bf16 = cx->pipeline(lib_dspark, "dspark_markov_joint_tree_bf16");
-        p_dsp_mjoint_tree_q8   = cx->pipeline(lib_dspark, "dspark_markov_joint_tree_q8row");
-        p_dsp_mrnn        = cx->pipeline(lib_dspark, "dspark_markov_rnn_update");
-        p_dsp_mrnn_tree   = cx->pipeline(lib_dspark, "dspark_markov_rnn_update_tree");
-        p_dsp_add_bias    = cx->pipeline(lib_dspark, "dspark_add_bias");
-        p_dsp_comb_s1     = cx->pipeline(lib_dspark, "dspark_combine_argmax_s1");
-        p_dsp_comb_s2     = cx->pipeline(lib_dspark, "dspark_combine_argmax_s2");
-        p_dsp_add_bias7     = cx->pipeline(lib_dspark, "dspark_add_bias_7");
-        p_dsp_top512        = cx->pipeline(lib_dspark, "dspark_top512_shortlist");
-        p_dsp_score512_bf16 = cx->pipeline(lib_dspark, "dspark_score_512_bf16");
-        p_dsp_score512_q8   = cx->pipeline(lib_dspark, "dspark_score_512_q8row");
-        p_dsp_score512_sk6  = cx->pipeline(lib_dspark, "dspark_score_512_sk6");
-        p_dsp_score512_red  = cx->pipeline(lib_dspark, "dspark_score_512_reduce");
-        p_dsp_build_meff_q8 = cx->pipeline(lib_dspark, "dspark_build_meff_q8");
-        p_dsp_meff_argmax_q8 = cx->pipeline(lib_dspark, "dspark_meff_argmax_q8");
-        p_dsp_meff_top3_q8  = cx->pipeline(lib_dspark, "dspark_meff_top3_q8");
-        p_dsp_top3_red      = cx->pipeline(lib_dspark, "dspark_top3_reduce");
-        p_dsp_meff_top4_q8  = cx->pipeline(lib_dspark, "dspark_meff_top4_q8");
-        p_dsp_beam4_init_s1 = cx->pipeline(lib_dspark, "dspark_beam4_init_s1");
-        p_dsp_mjoint_beam4_bf16 = cx->pipeline(lib_dspark, "dspark_markov_joint_beam4_bf16");
-        p_dsp_mjoint_beam4_q8   = cx->pipeline(lib_dspark, "dspark_markov_joint_beam4_q8row");
-        p_dsp_mrnn_beam4        = cx->pipeline(lib_dspark, "dspark_markov_rnn_update_beam4");
-        p_dsp_meff_beam4_top2_q8 = cx->pipeline(lib_dspark, "dspark_meff_beam4_top2_q8");
-        p_dsp_beam4_select       = cx->pipeline(lib_dspark, "dspark_beam4_select");
+        if (use_dspark) {
+            p_dsp_mix         = cx->pipeline(lib_dspark, "dspark_mix_taps");
+            p_dsp_ctx_kv      = cx->pipeline(lib_dspark, "dspark_ctx_kv_store");
+            p_dsp_ctx_kv_tree = cx->pipeline(lib_dspark, "dspark_ctx_kv_store_tree");
+            p_dsp_ctx_kv_tree_commit = cx->pipeline(lib_dspark, "dspark_ctx_kv_tree_commit");
+            p_dsp_init_bf16   = cx->pipeline(lib_dspark, "dspark_init_block_bf16");
+            p_dsp_init_q8     = cx->pipeline(lib_dspark, "dspark_init_block_q8row");
+            p_dsp_qk_rope     = cx->pipeline(lib_dspark, "dspark_qk_norm_rope");
+            p_dsp_attn        = cx->pipeline(lib_dspark, "dspark_block_attn");
+            p_dsp_swiglu      = cx->pipeline(lib_dspark, "dspark_swiglu");
+            p_dsp_mjoint_bf16 = cx->pipeline(lib_dspark, "dspark_markov_joint_bf16");
+            p_dsp_mjoint_q8   = cx->pipeline(lib_dspark, "dspark_markov_joint_q8row");
+            p_dsp_mjoint_tree_bf16 = cx->pipeline(lib_dspark, "dspark_markov_joint_tree_bf16");
+            p_dsp_mjoint_tree_q8   = cx->pipeline(lib_dspark, "dspark_markov_joint_tree_q8row");
+            p_dsp_mrnn        = cx->pipeline(lib_dspark, "dspark_markov_rnn_update");
+            p_dsp_mrnn_tree   = cx->pipeline(lib_dspark, "dspark_markov_rnn_update_tree");
+            p_dsp_add_bias    = cx->pipeline(lib_dspark, "dspark_add_bias");
+            p_dsp_add_bias7     = cx->pipeline(lib_dspark, "dspark_add_bias_7");
+            p_dsp_build_meff_q8 = cx->pipeline(lib_dspark, "dspark_build_meff_q8");
+            p_dsp_meff_argmax_q8 = cx->pipeline(lib_dspark, "dspark_meff_argmax_q8");
+            p_dsp_meff_top4_q8  = cx->pipeline(lib_dspark, "dspark_meff_top4_q8");
+            p_dsp_beam4_init_s1 = cx->pipeline(lib_dspark, "dspark_beam4_init_s1");
+            p_dsp_mjoint_beam4_bf16 = cx->pipeline(lib_dspark, "dspark_markov_joint_beam4_bf16");
+            p_dsp_mjoint_beam4_q8   = cx->pipeline(lib_dspark, "dspark_markov_joint_beam4_q8row");
+            p_dsp_mrnn_beam4        = cx->pipeline(lib_dspark, "dspark_markov_rnn_update_beam4");
+            p_dsp_meff_beam4_top2_q8 = cx->pipeline(lib_dspark, "dspark_meff_beam4_top2_q8");
+            p_dsp_beam4_select       = cx->pipeline(lib_dspark, "dspark_beam4_select");
+        }
 
         // Allocate KV caches & ShortConv state pools (WorkingSet-aware auto-ctx sizing for 16/24/32 GB Mac M1/M2/M3/M4!)
         const auto& c = mod->man.c;
@@ -598,7 +588,6 @@ struct InkMetalRunner {
         b_slot_tok_idx = cx->alloc(MB * 4);
 
         b_cur       = cx->alloc(MB * D * 4);
-        b_res       = cx->alloc(MB * D * 4);
         b_blocks    = cx->alloc(6 * MB * D * 4);
         b_prelude   = cx->alloc(MB * D * 4);
         b_bank_blk  = cx->alloc(2 * MB * D * 4);
@@ -639,7 +628,6 @@ struct InkMetalRunner {
         b_moe_raw   = cx->alloc(MB * D * 4);
         b_moe_out   = cx->alloc(MB * D * 4);
 
-        b_h_out     = cx->alloc(MB * D * 4);
         b_h_norm    = cx->alloc(MB * D * 4);
         b_h_gather  = cx->alloc(64ul * D * 4);
         // Logits buffer: up to min(max_batch, 64) rows simultaneously (prefill uses last-token-only mode!)
@@ -674,9 +662,6 @@ struct InkMetalRunner {
                 dsp_tree_v[l] = cx->alloc(dtkv);
             }
             bd_tree_states = cx->alloc(9ul * 256ul * sizeof(float));  // [0..7] main states + [8] branch scratch state
-            bd_tree_top3_i = cx->alloc(7ul * 3ul * sizeof(int32_t));
-            bd_tree_top3_v = cx->alloc(7ul * 3ul * sizeof(float));
-            bd_tree_btoks  = cx->alloc(8ul * 8ul * sizeof(int32_t));  // up to 8 branches x 8 tokens
             bd_beam_st_in  = cx->alloc(4ul * 256ul * sizeof(float));
             bd_beam_st_out = cx->alloc(4ul * 256ul * sizeof(float));
             bd_beam_lat    = cx->alloc(4ul * 256ul * sizeof(float));
@@ -690,7 +675,6 @@ struct InkMetalRunner {
             dsp_frnn_tmp  = cx->alloc(MB * D * 4);
 
             bd_cur         = cx->alloc(8 * D * 4);
-            bd_res         = cx->alloc(8 * D * 4);
             bd_h           = cx->alloc(8 * D * 4);
             bd_q           = cx->alloc(8 * 3072 * 4);
             bd_k           = cx->alloc(8 * 1024 * 4);
@@ -708,8 +692,6 @@ struct InkMetalRunner {
             bd_latent      = cx->alloc(256 * 4);
             bd_corr        = cx->alloc(D * 4);
             bd_tok_chain   = cx->alloc(8 * 4);
-            bd_cand_val    = cx->alloc(7ul * 512ul * sizeof(float));
-            bd_cand_idx    = cx->alloc(7ul * 512ul * sizeof(int32_t));
 
             // Precompute EXACT low-rank M_eff = unembed @ hidden_out.weight [V, 256] as Q8_ROW (~52 MiB, ~12 ms at init)!
             const auto& uti = mod->man.get("model.llm.unembed.weight");
@@ -778,7 +760,6 @@ struct InkMetalRunner {
             p_mpp_mm_32_64      = cx->pipeline(lib_mpp, "ink_mpp_mm_f16_32_64_4");
             p_mpp_mm_64_64      = cx->pipeline(lib_mpp, "ink_mpp_mm_f16_64_64_4");
             p_mpp_mm_64_128     = cx->pipeline(lib_mpp, "ink_mpp_mm_f16_64_128_4");
-            p_mpp_mm_128_64     = cx->pipeline(lib_mpp, "ink_mpp_mm_f16_128_64_4");
             p_mpp_mm_i8_8_64    = cx->pipeline(lib_mpp, "ink_mpp_mm_i8_8_64_4");
             p_mpp_mm_i8_16_64   = cx->pipeline(lib_mpp, "ink_mpp_mm_i8_16_64_4");
             p_mpp_mm_i8_32_64   = cx->pipeline(lib_mpp, "ink_mpp_mm_i8_32_64_4");
@@ -3220,383 +3201,6 @@ struct InkMetalRunner {
         }
     }
 
-    // Multi-Branch Tree DSpark Drafter (Exact 0.00000 KLD, zero extra 3-layer DSpark or unembed compute!)
-    // Builds a probability-optimal draft tree of up to `tree_budget` nodes (e.g. 12, 16, 24; <= 32) rooted at anchor_tok.
-    int dspark_draft_tree(int slot, int32_t anchor_tok, int anchor_pos, int tree_budget, InkDraftTree& out) {
-        out.M = 0;
-        out.tok_ids.clear(); out.parents.clear(); out.depths.clear(); out.anc_masks.clear();
-        tree_budget = std::max(2, std::min(32, tree_budget));
-        if (!use_dspark || !use_dspark_meff || anchor_pos <= 0) return 0;
-        const auto& c = mod->man.c;
-        const int main_len = std::min(7, std::min(tree_budget - 1, max_ctx - anchor_pos - 2));
-        if (main_len <= 0) return 0;
-        const int D = c.hidden;
-        const int V = c.vocab_unpadded;
-        const int nparts_meff = (V + 31) / 32;
-
-        // Seed tok_chain[0] = anchor_tok and zero initial Markov state bd_tree_states[0]
-        bd_tok_chain.as<int32_t>()[0] = anchor_tok;
-        std::memset(bd_tree_states.ptr, 0, 256 * sizeof(float));
-
-        std::vector<mtl::Dispatch> ds;
-        ds.reserve(256);
-        auto push_copy = [&](const mtl::Arg& src, const mtl::Arg& dst, int n_floats) {
-            mtl::Dispatch d;
-            d.p = &p_copy_f32;
-            d.grid[0] = (uint32_t)((n_floats + 255) / 256); d.tg[0] = 256;
-            d.args = {src, dst, mtl::Arg::V(n_floats)};
-            ds.push_back(std::move(d));
-        };
-
-        // Phase A: 1) Init Block-8 + 3 non-causal DSpark layers + Final norm + batched unembed(main_len)
-        {
-            const auto& eti = mod->man.get("model.llm.embed.weight");
-            mtl::Dispatch d;
-            d.grid[0] = 8; d.tg[0] = 256;
-            if (eti.fmt == FMT_BF16) {
-                d.p = &p_dsp_init_bf16;
-                d.args = {mod->tw("model.llm.embed.weight"), mod->tw("model.llm.embed_norm.weight"),
-                          mod->dw("dspark.mask_embed"), mtl::Arg::B(bd_cur), mtl::Arg::V(anchor_tok)};
-            } else {
-                d.p = &p_dsp_init_q8;
-                d.args = {mod->tw("model.llm.embed.weight"), mod->tw("model.llm.embed_norm.weight"),
-                          mod->dw("dspark.mask_embed"), mtl::Arg::B(bd_cur), mtl::Arg::V(anchor_tok),
-                          mtl::Arg::V(c.vocab_padded)};
-            }
-            ds.push_back(std::move(d));
-        }
-        for (int il = 0; il < 3; ++il) {
-            std::string lp = "dspark.layers." + std::to_string(il);
-            {
-                mtl::Dispatch d;
-                d.p = &p_rms_norm; d.grid[0] = 8; d.tg[0] = 256;
-                d.args = {mtl::Arg::B(bd_cur), mod->dw(lp + ".input_layernorm.weight"), mtl::Arg::B(bd_h), mtl::Arg::V(D)};
-                ds.push_back(std::move(d));
-            }
-            if (use_mpp && use_dspark_f16) {
-                push_f32_to_f16(ds, mtl::Arg::B(bd_h), mtl::Arg::B(b_mpp_x_f16), 8 * D, true);
-                push_mpp_gemm(ds, mtl::Arg::B(w_dsp_q_f16[il]), mtl::Arg::B(b_mpp_x_f16), mtl::Arg::B(bd_q), 8, 3072, D, 3072, true);
-                push_mpp_gemm(ds, mtl::Arg::B(w_dsp_k_f16[il]), mtl::Arg::B(b_mpp_x_f16), mtl::Arg::B(bd_k), 8, 1024, D, 1024, false);
-                push_mpp_gemm(ds, mtl::Arg::B(w_dsp_v_f16[il]), mtl::Arg::B(b_mpp_x_f16), mtl::Arg::B(bd_v), 8, 1024, D, 1024, false);
-            } else {
-                push_dspark_linear(ds, lp + ".self_attn.q_proj.weight", mtl::Arg::B(bd_h), mtl::Arg::B(bd_q), 8, true);
-                push_dspark_linear(ds, lp + ".self_attn.k_proj.weight", mtl::Arg::B(bd_h), mtl::Arg::B(bd_k), 8, false);
-                push_dspark_linear(ds, lp + ".self_attn.v_proj.weight", mtl::Arg::B(bd_h), mtl::Arg::B(bd_v), 8, false);
-            }
-            {
-                int nh = 24, nkv = 8;
-                mtl::Dispatch dq; dq.p = &p_dsp_qk_rope; dq.grid[0] = 8; dq.grid[1] = 24; dq.tg[0] = 128;
-                dq.args = {mtl::Arg::B(bd_q), mod->dw(lp + ".self_attn.q_norm.weight"),
-                           mtl::Arg::V(nh), mtl::Arg::V(anchor_pos), mtl::Arg::V(c.dspark_rope_theta)};
-                ds.push_back(std::move(dq));
-                mtl::Dispatch dk; dk.barrier = false; dk.p = &p_dsp_qk_rope; dk.grid[0] = 8; dk.grid[1] = 8; dk.tg[0] = 128;
-                dk.args = {mtl::Arg::B(bd_k), mod->dw(lp + ".self_attn.k_norm.weight"),
-                           mtl::Arg::V(nkv), mtl::Arg::V(anchor_pos), mtl::Arg::V(c.dspark_rope_theta)};
-                ds.push_back(std::move(dk));
-            }
-            {
-                int is_swa = c.dspark_is_swa[il];
-                mtl::Dispatch da; da.p = &p_dsp_attn; da.grid[0] = 8; da.grid[1] = 24; da.tg[0] = 128;
-                da.args = {mtl::Arg::B(bd_q), mtl::Arg::B(bd_k), mtl::Arg::B(bd_v),
-                           mtl::Arg::B(dsp_ctx_k[il]), mtl::Arg::B(dsp_ctx_v[il]), mtl::Arg::B(bd_ao),
-                           mtl::Arg::V(slot), mtl::Arg::V(anchor_pos), mtl::Arg::V(is_swa),
-                           mtl::Arg::V(c.dspark_swa_win), mtl::Arg::V(dsp_kv_stride[il])};
-                ds.push_back(std::move(da));
-            }
-            if (use_mpp && use_dspark_f16) {
-                push_f32_to_f16(ds, mtl::Arg::B(bd_ao), mtl::Arg::B(b_mpp_x_f16), 8 * 3072, true);
-                push_mpp_gemm(ds, mtl::Arg::B(w_dsp_o_f16[il]), mtl::Arg::B(b_mpp_x_f16), mtl::Arg::B(bd_proj), 8, D, 3072, D, true);
-            } else {
-                push_dspark_linear(ds, lp + ".self_attn.o_proj.weight", mtl::Arg::B(bd_ao), mtl::Arg::B(bd_proj), 8);
-            }
-            {
-                int n8d = 8 * D;
-                mtl::Dispatch d; d.p = &p_add; d.grid[0] = (uint32_t)((n8d + 255) / 256); d.tg[0] = 256;
-                d.args = {mtl::Arg::B(bd_cur), mtl::Arg::B(bd_proj), mtl::Arg::B(bd_cur), mtl::Arg::V(n8d)};
-                ds.push_back(std::move(d));
-            }
-            {
-                mtl::Dispatch d; d.p = &p_rms_norm; d.grid[0] = 8; d.tg[0] = 256;
-                d.args = {mtl::Arg::B(bd_cur), mod->dw(lp + ".post_attention_layernorm.weight"), mtl::Arg::B(bd_h), mtl::Arg::V(D)};
-                ds.push_back(std::move(d));
-            }
-            if (use_mpp && use_dspark_f16) {
-                push_f32_to_f16(ds, mtl::Arg::B(bd_h), mtl::Arg::B(b_mpp_x_f16), 8 * D, true);
-                push_mpp_gemm(ds, mtl::Arg::B(w_dsp_g_f16[il]), mtl::Arg::B(b_mpp_x_f16), mtl::Arg::B(bd_mg), 8, 9216, D, 9216, true);
-                push_mpp_gemm(ds, mtl::Arg::B(w_dsp_u_f16[il]), mtl::Arg::B(b_mpp_x_f16), mtl::Arg::B(bd_mu), 8, 9216, D, 9216, false);
-            } else {
-                push_dspark_linear(ds, lp + ".mlp.gate_proj.weight", mtl::Arg::B(bd_h), mtl::Arg::B(bd_mg), 8, true);
-                push_dspark_linear(ds, lp + ".mlp.up_proj.weight", mtl::Arg::B(bd_h), mtl::Arg::B(bd_mu), 8, false);
-            }
-            {
-                int n8i = 8 * 9216;
-                mtl::Dispatch d; d.p = &p_dsp_swiglu; d.grid[0] = (uint32_t)((n8i + 255) / 256); d.tg[0] = 256;
-                d.args = {mtl::Arg::B(bd_mg), mtl::Arg::B(bd_mu), mtl::Arg::B(bd_mh), mtl::Arg::V(n8i)};
-                ds.push_back(std::move(d));
-            }
-            if (use_mpp && use_dspark_f16) {
-                push_f32_to_f16(ds, mtl::Arg::B(bd_mh), mtl::Arg::B(b_mpp_x_f16), 8 * 9216, true);
-                push_mpp_gemm(ds, mtl::Arg::B(w_dsp_d_f16[il]), mtl::Arg::B(b_mpp_x_f16), mtl::Arg::B(bd_proj), 8, D, 9216, D, true);
-            } else {
-                push_dspark_linear(ds, lp + ".mlp.down_proj.weight", mtl::Arg::B(bd_mh), mtl::Arg::B(bd_proj), 8);
-            }
-            {
-                int n8d = 8 * D;
-                mtl::Dispatch d; d.p = &p_add; d.grid[0] = (uint32_t)((n8d + 255) / 256); d.tg[0] = 256;
-                d.args = {mtl::Arg::B(bd_cur), mtl::Arg::B(bd_proj), mtl::Arg::B(bd_cur), mtl::Arg::V(n8d)};
-                ds.push_back(std::move(d));
-            }
-        }
-        {
-            mtl::Dispatch d; d.p = &p_rms_norm; d.grid[0] = 8; d.tg[0] = 256;
-            d.args = {mtl::Arg::B(bd_cur), mod->dw("dspark.norm.weight"), mtl::Arg::B(bd_cur), mtl::Arg::V(D)};
-            ds.push_back(std::move(d));
-        }
-        {
-            mtl::Dispatch db;
-            db.p = &p_dsp_add_bias7; db.grid[0] = (uint32_t)main_len; db.tg[0] = 256;
-            db.args = {mtl::Arg::B(bd_cur), mod->dw("dspark.markov_head.hidden_out.bias"), mtl::Arg::B(bd_h)};
-            ds.push_back(std::move(db));
-        }
-        push_trunk_linear(ds, "model.llm.unembed.weight", mtl::Arg::B(bd_h), mtl::Arg::B(b_logits), main_len, V);
-
-        // Phase A: 2) Main chain 1..main_len, saving bd_tree_states[1..main_len] AND full-vocab Top-3!
-        const auto& mw1_ti = mod->man.get_d("dspark.markov_head.markov_w1.weight");
-        for (int s = 1; s <= main_len; ++s) {
-            const size_t sin_off  = (size_t)(s - 1) * 256ul * sizeof(float);
-            const size_t sout_off = (size_t)s * 256ul * sizeof(float);
-            int tidx = s - 1;
-            {
-                mtl::Dispatch d;
-                d.grid[0] = (5120 + 255) / 256; d.tg[0] = 256;
-                if (mw1_ti.fmt == FMT_BF16) {
-                    d.p = &p_dsp_mjoint_tree_bf16;
-                    d.args = {mtl::Arg::B(bd_tree_states, sin_off), mod->dw("dspark.markov_head.markov_w1.weight"),
-                              mtl::Arg::B(bd_cur), mtl::Arg::B(dsp_frnn_slot, (size_t)slot * D * 4),
-                              mtl::Arg::B(bd_tok_chain), mtl::Arg::B(bd_joint), mtl::Arg::V(tidx), mtl::Arg::V(s)};
-                } else {
-                    d.p = &p_dsp_mjoint_tree_q8;
-                    d.args = {mtl::Arg::B(bd_tree_states, sin_off), mod->dw("dspark.markov_head.markov_w1.weight"),
-                              mtl::Arg::B(bd_cur), mtl::Arg::B(dsp_frnn_slot, (size_t)slot * D * 4),
-                              mtl::Arg::B(bd_tok_chain), mtl::Arg::B(bd_joint), mtl::Arg::V(tidx), mtl::Arg::V(s),
-                              mtl::Arg::V(c.vocab_padded)};
-                }
-                ds.push_back(std::move(d));
-            }
-            push_dspark_linear(ds, "dspark.markov_head.rnn_proj.weight", mtl::Arg::B(bd_joint), mtl::Arg::B(bd_rproj), 1);
-            {
-                mtl::Dispatch d; d.p = &p_dsp_mrnn_tree; d.grid[0] = 1; d.tg[0] = 256;
-                d.args = {mtl::Arg::B(bd_rproj), mod->dw("dspark.markov_head.rnn_proj.bias"),
-                          mtl::Arg::B(bd_tree_states, sin_off), mtl::Arg::B(bd_tree_states, sout_off), mtl::Arg::B(bd_latent)};
-                ds.push_back(std::move(d));
-            }
-            {
-                const size_t boff = (size_t)(s - 1) * (size_t)V * sizeof(float);
-                mtl::Dispatch dm;
-                dm.p = &p_dsp_meff_top3_q8; dm.grid[0] = (uint32_t)nparts_meff; dm.tg[0] = 256;
-                dm.args = {mtl::Arg::B(b_logits, boff), mtl::Arg::B(bd_meff_sc), mtl::Arg::B(bd_meff_q),
-                           mtl::Arg::B(bd_latent), mtl::Arg::B(bd_part_val), mtl::Arg::B(bd_part_idx), mtl::Arg::V(V)};
-                ds.push_back(std::move(dm));
-                mtl::Dispatch dr;
-                dr.p = &p_dsp_top3_red; dr.grid[0] = 1; dr.tg[0] = 256;
-                dr.args = {mtl::Arg::B(bd_part_val), mtl::Arg::B(bd_part_idx),
-                           mtl::Arg::B(bd_tok_chain, (size_t)s * 4),
-                           mtl::Arg::B(bd_tree_top3_i, (size_t)(s - 1) * 3ul * 4),
-                           mtl::Arg::B(bd_tree_top3_v, (size_t)(s - 1) * 3ul * 4),
-                           mtl::Arg::V(nparts_meff)};
-                ds.push_back(std::move(dr));
-            }
-        }
-        cx->run_graph(ds);
-
-        // Unified Probability-Optimal Tree Planner:
-        // Competes BOTH main-chain depths (s=2..main_len) AND branches (top2/top3 + continuations) in ONE
-        // expected-yield priority queue! Automatically produces pure 7-deep chains on confident code (0 Phase-B!)
-        // and compact branching trees on uncertain chat/math (same M=6..8 verify cost, higher alpha!).
-        const int32_t* t3i = bd_tree_top3_i.as<int32_t>();
-        const float*   t3v = bd_tree_top3_v.as<float>();
-        out.tok_ids.push_back(anchor_tok);
-        out.parents.push_back(-1);
-        out.depths.push_back(0);
-        out.anc_masks.push_back(1u);
-
-        // Always include depth-1 top-1 (node 1)
-        out.tok_ids.push_back(t3i[0]);
-        out.parents.push_back(0);
-        out.depths.push_back(1);
-        out.anc_masks.push_back(3u);
-
-        const int rem_budget = tree_budget - 2;
-        if (rem_budget <= 0) { out.M = (int)out.tok_ids.size(); return out.M; }
-
-        struct BrCand { int s; int rank; int32_t root_tok; double root_p; int count = 0; };
-        std::vector<BrCand> cands;
-        cands.reserve(main_len * 2);
-        struct NodeChoice { double score; int is_main; int idx; int off; };
-        std::vector<NodeChoice> choices;
-        choices.reserve(80);
-
-        double surv = 1.0;
-        for (int s = 1; s <= main_len; ++s) {
-            const float v0 = t3v[(s - 1) * 3 + 0];
-            const float v1 = t3v[(s - 1) * 3 + 1];
-            const float v2 = t3v[(s - 1) * 3 + 2];
-            const int32_t i0 = t3i[(s - 1) * 3 + 0];
-            const int32_t i1 = t3i[(s - 1) * 3 + 1];
-            const int32_t i2 = t3i[(s - 1) * 3 + 2];
-            const double e1 = std::exp(std::max(-20.0, (double)(v1 - v0) / 1.25));
-            const double e2 = std::exp(std::max(-20.0, (double)(v2 - v0) / 1.25));
-            const double z = 1.0 + e1 + e2 + 0.15;
-            const double p0 = 1.0 / z, p1 = e1 / z, p2 = e2 / z;
-            if (s >= 2) choices.push_back({surv * p0, 1, s, 0});
-            if (i1 != i0) {
-                const int ci = (int)cands.size();
-                cands.push_back({s, 1, i1, surv * p1, 0});
-                double w = surv * p1;
-                for (int off = 0; off <= main_len - s; ++off) {
-                    choices.push_back({w, 0, ci, off});
-                    w *= 0.65;
-                }
-            }
-            if (i2 != i0 && i2 != i1) {
-                const int ci = (int)cands.size();
-                cands.push_back({s, 2, i2, surv * p2, 0});
-                double w = surv * p2;
-                for (int off = 0; off <= main_len - s; ++off) {
-                    choices.push_back({w, 0, ci, off});
-                    w *= 0.65;
-                }
-            }
-            surv *= p0;
-        }
-        std::sort(choices.begin(), choices.end(), [](const NodeChoice& a, const NodeChoice& b) {
-            return a.score > b.score;
-        });
-
-        int chosen_main = 1, used_nodes = 0, active_branches = 0;
-        for (const auto& ch : choices) {
-            if (used_nodes >= rem_budget) break;
-            if (ch.is_main) {
-                if (ch.idx <= chosen_main) continue;
-                chosen_main = ch.idx;
-                ++used_nodes;
-            } else {
-                const int ci = ch.idx;
-                if (cands[ci].s - 1 > chosen_main) continue;
-                if (cands[ci].count == 0) {
-                    if (active_branches >= 8) continue;
-                    ++active_branches;
-                }
-                if (ch.off + 1 <= cands[ci].count) continue;
-                cands[ci].count = ch.off + 1;
-                ++used_nodes;
-            }
-        }
-
-        // Append selected main-chain depths 2..chosen_main (nodes 2..chosen_main)
-        for (int s = 2; s <= chosen_main; ++s) {
-            out.tok_ids.push_back(t3i[(s - 1) * 3 + 0]);
-            out.parents.push_back(s - 1);
-            out.depths.push_back(s);
-            out.anc_masks.push_back(out.anc_masks[s - 1] | (1u << s));
-        }
-
-        // Collect selected branches; run Phase B ONLY for continuations (count > 1)!
-        std::vector<BrCand> sel;
-        int32_t* btoks = bd_tree_btoks.as<int32_t>();
-        bool need_phase_b = false;
-        for (const auto& bc : cands) {
-            if (bc.count > 0) {
-                const int bi = (int)sel.size();
-                btoks[bi * 8 + 0] = bc.root_tok;
-                if (bc.count > 1) need_phase_b = true;
-                sel.push_back(bc);
-            }
-        }
-
-        if (need_phase_b) {
-            std::vector<mtl::Dispatch> dsb;
-            dsb.reserve(128);
-            const size_t scratch_st_off = 8ul * 256ul * sizeof(float);
-            for (int bi = 0; bi < (int)sel.size(); ++bi) {
-                const auto& bc = sel[bi];
-                const int n_cont = bc.count - 1;
-                if (n_cont <= 0) continue;
-                for (int k = 1; k <= n_cont; ++k) {
-                    const int step_s = bc.s + k;
-                    const size_t sin_off = (k == 1) ? ((size_t)bc.s * 256ul * sizeof(float)) : scratch_st_off;
-                    int tidx = bi * 8 + (k - 1);
-                    {
-                        mtl::Dispatch d;
-                        d.grid[0] = (5120 + 255) / 256; d.tg[0] = 256;
-                        if (mw1_ti.fmt == FMT_BF16) {
-                            d.p = &p_dsp_mjoint_tree_bf16;
-                            d.args = {mtl::Arg::B(bd_tree_states, sin_off), mod->dw("dspark.markov_head.markov_w1.weight"),
-                                      mtl::Arg::B(bd_cur), mtl::Arg::B(dsp_frnn_slot, (size_t)slot * D * 4),
-                                      mtl::Arg::B(bd_tree_btoks), mtl::Arg::B(bd_joint), mtl::Arg::V(tidx), mtl::Arg::V(step_s)};
-                        } else {
-                            d.p = &p_dsp_mjoint_tree_q8;
-                            d.args = {mtl::Arg::B(bd_tree_states, sin_off), mod->dw("dspark.markov_head.markov_w1.weight"),
-                                      mtl::Arg::B(bd_cur), mtl::Arg::B(dsp_frnn_slot, (size_t)slot * D * 4),
-                                      mtl::Arg::B(bd_tree_btoks), mtl::Arg::B(bd_joint), mtl::Arg::V(tidx), mtl::Arg::V(step_s),
-                                      mtl::Arg::V(c.vocab_padded)};
-                        }
-                        dsb.push_back(std::move(d));
-                    }
-                    push_dspark_linear(dsb, "dspark.markov_head.rnn_proj.weight", mtl::Arg::B(bd_joint), mtl::Arg::B(bd_rproj), 1);
-                    {
-                        mtl::Dispatch d; d.p = &p_dsp_mrnn_tree; d.grid[0] = 1; d.tg[0] = 256;
-                        d.args = {mtl::Arg::B(bd_rproj), mod->dw("dspark.markov_head.rnn_proj.bias"),
-                                  mtl::Arg::B(bd_tree_states, sin_off), mtl::Arg::B(bd_tree_states, scratch_st_off), mtl::Arg::B(bd_latent)};
-                        dsb.push_back(std::move(d));
-                    }
-                    {
-                        const size_t boff = (size_t)(step_s - 1) * (size_t)V * sizeof(float);
-                        mtl::Dispatch dm;
-                        dm.p = &p_dsp_meff_argmax_q8; dm.grid[0] = (uint32_t)nparts_meff; dm.tg[0] = 256;
-                        dm.args = {mtl::Arg::B(b_logits, boff), mtl::Arg::B(bd_meff_sc), mtl::Arg::B(bd_meff_q),
-                                   mtl::Arg::B(bd_latent), mtl::Arg::B(bd_part_val), mtl::Arg::B(bd_part_idx), mtl::Arg::V(V)};
-                        dsb.push_back(std::move(dm));
-                        mtl::Dispatch dr;
-                        dr.p = &p_argmax_part; dr.grid[0] = 1; dr.tg[0] = 256;
-                        dr.args = {mtl::Arg::B(bd_part_val), mtl::Arg::B(bd_part_idx),
-                                   mtl::Arg::B(bd_tree_btoks, (size_t)(bi * 8 + k) * sizeof(int32_t)), mtl::Arg::V(nparts_meff)};
-                        dsb.push_back(std::move(dr));
-                    }
-                }
-            }
-            cx->run_graph(dsb);
-        }
-
-        // Assemble final topologically-sorted tree (unique children per parent guaranteed!)
-        for (int bi = 0; bi < (int)sel.size(); ++bi) {
-            const auto& bc = sel[bi];
-            int par = bc.s - 1;
-            for (int k = 0; k < bc.count; ++k) {
-                if ((int)out.tok_ids.size() >= tree_budget) break;
-                const int32_t tok = btoks[bi * 8 + k];
-                int dup = -1;
-                for (int idx = par + 1; idx < (int)out.tok_ids.size(); ++idx) {
-                    if (out.parents[idx] == par && out.tok_ids[idx] == tok) { dup = idx; break; }
-                }
-                if (dup >= 0) {
-                    par = dup;
-                    continue;
-                }
-                const int nid = (int)out.tok_ids.size();
-                out.tok_ids.push_back(tok);
-                out.parents.push_back(par);
-                out.depths.push_back(bc.s + k);
-                out.anc_masks.push_back(out.anc_masks[par] | (1u << nid));
-                par = nid;
-            }
-        }
-        out.M = (int)out.tok_ids.size();
-        out.is_linear = true;
-        for (int i = 1; i < out.M; ++i) if (out.parents[i] != i - 1) { out.is_linear = false; break; }
-        return out.M;
-    }
-
     // True W=4 Parallel On-GPU Markov Beam Tree + Sparse-MoE Bayes-Optimal Dynamic Tree Sizing!
     // - Runs 3-layer DSpark + batched unembed + W=4 7-step Parallel Beam Search in ONE SINGLE Metal CB (0 host sync!)
     // - Reads 51 MiB M_eff ONCE across all 4 beams (~0.14 ms/depth) -> produces 52-node exact beam pool
@@ -3913,7 +3517,8 @@ struct InkMetalRunner {
         return out.M;
     }
 
-    bool compile_shaders(const std::string& kernel_dir, std::string& err);
+    bool compile_shaders(const std::string& kernel_dir, std::string& err,
+                         bool need_dspark = false, bool need_dflash2 = false, bool need_vision = false);
 
 private:
     mtl::Pipeline p_copy_f32;
