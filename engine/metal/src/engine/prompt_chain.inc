@@ -486,17 +486,30 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                    mtl::Arg::B(b.ggb), mtl::Arg::B(b.gkq), mtl::Arg::B(ghist_[1 - hp][(size_t) gi]), mtl::Arg::V(ga)},
                   G_HK + G_HV / 2, nT, 256);
             }
+            const mtl::Arg z_arg = b.fused ? mtl::Arg::B(b.yf, (size_t) 4 * G_CONV) : mtl::Arg::B(b.z);
+            bool gdn_post_done = false;
             if (b.gwy && nT >= 32) {
                 const uint32_t nc = (uint32_t) ((nT + 31) / 32);
                 D(P_(b.lgdn, "gdn_cprep2", mtl::Constants().i(6, 0)),
                   {mtl::Arg::B(b.gqn), mtl::Arg::B(b.gkn), mtl::Arg::B(b.gvc), mtl::Arg::B(b.ggb),
                    mtl::Arg::B(b.gwy_U), mtl::Arg::B(b.gwy_W), mtl::Arg::B(b.gwy_lg), mtl::Arg::B(b.gwy_M), mtl::Arg::V(ga)},
                   G_HV, nc, 256);
-                D(P_(b.lgdn, "gdn_cstate2", mtl::Constants().i(6, 0)),
-                  {mtl::Arg::B(gst_[(size_t) gi]), mtl::Arg::B(b.gqn), mtl::Arg::B(b.gkn),
-                   mtl::Arg::B(b.gwy_U), mtl::Arg::B(b.gwy_W), mtl::Arg::B(b.gwy_lg), mtl::Arg::B(b.gwy_M),
-                   mtl::Arg::B(b.go), mtl::Arg::V(ga)},
-                  G_HV * 4, 1, 128);
+                const mtl::Pipeline* pf = b.fused ? P_(b.lgdn, "gdn_cstate2_f", mtl::Constants().i(6, 0).i(7, G_GDNF), "gdn_cstate2_f_ld")
+                                                  : P_(b.lgdn, "gdn_cstate2_f", mtl::Constants().i(6, 0));
+                if (pf->max_threads >= 512) {
+                    D(pf,
+                      {mtl::Arg::B(gst_[(size_t) gi]), mtl::Arg::B(b.gqn), mtl::Arg::B(b.gkn),
+                       mtl::Arg::B(b.gwy_U), mtl::Arg::B(b.gwy_W), mtl::Arg::B(b.gwy_lg), mtl::Arg::B(b.gwy_M),
+                       z_arg, mtl::Arg::B(W_, T(bl + "ssm_norm.weight").offset), mtl::Arg::B(b.ygh), mtl::Arg::B(b.yg), mtl::Arg::V(ga)},
+                      G_HV, 1, 512);
+                    gdn_post_done = true;
+                } else {
+                    D(P_(b.lgdn, "gdn_cstate2", mtl::Constants().i(6, 0)),
+                      {mtl::Arg::B(gst_[(size_t) gi]), mtl::Arg::B(b.gqn), mtl::Arg::B(b.gkn),
+                       mtl::Arg::B(b.gwy_U), mtl::Arg::B(b.gwy_W), mtl::Arg::B(b.gwy_lg), mtl::Arg::B(b.gwy_M),
+                       mtl::Arg::B(b.go), mtl::Arg::V(ga)},
+                      G_HV * 4, 1, 128);
+                }
             } else {
                 const char* gsn = gdn_scan_name(cx_->device_name(), nT);
                 const uint32_t gtg = std::string(gsn).rfind("gdn_scanr_8", 0) == 0 ? 256u : 128u;
@@ -505,15 +518,13 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                    mtl::Arg::B(b.gkq), mtl::Arg::B(b.go), mtl::Arg::V(ga)},
                   G_HV * 4, 1, gtg);
             }
-            if (b.fused)
-                D(P_(b.lgdn, "gdn_post", mtl::Constants().i(7, G_GDNF), "gdn_post_f"),
-                  {mtl::Arg::B(b.go), mtl::Arg::B(b.yf, (size_t) 4 * G_CONV), mtl::Arg::B(W_, T(bl + "ssm_norm.weight").offset),
-                   mtl::Arg::B(b.ygh), mtl::Arg::B(b.yg), mtl::Arg::V(ga)},
+            if (!gdn_post_done) {
+                const mtl::Pipeline* post_p = b.fused ? P_(b.lgdn, "gdn_post", mtl::Constants().i(7, G_GDNF), "gdn_post_f")
+                                                      : P_(b.lgdn, "gdn_post");
+                D(post_p, {mtl::Arg::B(b.go), z_arg, mtl::Arg::B(W_, T(bl + "ssm_norm.weight").offset),
+                           mtl::Arg::B(b.ygh), mtl::Arg::B(b.yg), mtl::Arg::V(ga)},
                   G_HV, nT, 128);
-            else
-                D(P_(b.lgdn, "gdn_post"), {mtl::Arg::B(b.go), mtl::Arg::B(b.z), mtl::Arg::B(W_, T(bl + "ssm_norm.weight").offset),
-                                          mtl::Arg::B(b.ygh), mtl::Arg::B(b.yg), mtl::Arg::V(ga)},
-                  G_HV, nT, 128);
+            }
             rot16(b.ygh, G_ZV);
             gemm(b.ygh, b.Wout, b.bo, nT, N, G_ZV);
             ++gi;
@@ -1129,17 +1140,32 @@ bool Window::pc_chunk_multi(const std::vector<MultiSeg>& chunk_segs, int nT, std
                        mtl::Arg::B(ghist_of(sp.set, 1 - sp.hp, gi)), mtl::Arg::V(ga)},
                       G_HK + G_HV / 2, sp.len, 256);
                 }
+                const mtl::Arg z_arg = b.fused ? mtl::Arg::B(b.yf, (size_t) sp.off * G_GDNF * 4 + (size_t) 4 * G_CONV)
+                                               : mtl::Arg::B(b.z, o_gvc);
+                bool gdn_post_done = false;
                 if (b.gwy && sp.len >= 32) {
                     const uint32_t nc = (uint32_t) ((sp.len + 31) / 32);
                     D(P_(b.lgdn, "gdn_cprep2", mtl::Constants().i(6, 0)),
                       {mtl::Arg::B(b.gqn, o_gqn), mtl::Arg::B(b.gkn, o_gqn), mtl::Arg::B(b.gvc, o_gvc), mtl::Arg::B(b.ggb, o_ggb),
                        mtl::Arg::B(b.gwy_U), mtl::Arg::B(b.gwy_W), mtl::Arg::B(b.gwy_lg), mtl::Arg::B(b.gwy_M), mtl::Arg::V(ga)},
                       G_HV, nc, 256);
-                    D(P_(b.lgdn, "gdn_cstate2", mtl::Constants().i(6, 0)),
-                      {mtl::Arg::B(gst_of(sp.set, gi)), mtl::Arg::B(b.gqn, o_gqn), mtl::Arg::B(b.gkn, o_gqn),
-                       mtl::Arg::B(b.gwy_U), mtl::Arg::B(b.gwy_W), mtl::Arg::B(b.gwy_lg), mtl::Arg::B(b.gwy_M),
-                       mtl::Arg::B(b.go, o_gvc), mtl::Arg::V(ga)},
-                      G_HV * 4, 1, 128);
+                    const mtl::Pipeline* pf = b.fused ? P_(b.lgdn, "gdn_cstate2_f", mtl::Constants().i(6, 0).i(7, G_GDNF), "gdn_cstate2_f_ld")
+                                                      : P_(b.lgdn, "gdn_cstate2_f", mtl::Constants().i(6, 0));
+                    if (pf->max_threads >= 512) {
+                        D(pf,
+                          {mtl::Arg::B(gst_of(sp.set, gi)), mtl::Arg::B(b.gqn, o_gqn), mtl::Arg::B(b.gkn, o_gqn),
+                           mtl::Arg::B(b.gwy_U), mtl::Arg::B(b.gwy_W), mtl::Arg::B(b.gwy_lg), mtl::Arg::B(b.gwy_M),
+                           z_arg, mtl::Arg::B(W_, T(bl + "ssm_norm.weight").offset), mtl::Arg::B(b.ygh, o_ygh), mtl::Arg::B(b.yg, o_gvc),
+                           mtl::Arg::V(ga)},
+                          G_HV, 1, 512);
+                        gdn_post_done = true;
+                    } else {
+                        D(P_(b.lgdn, "gdn_cstate2", mtl::Constants().i(6, 0)),
+                          {mtl::Arg::B(gst_of(sp.set, gi)), mtl::Arg::B(b.gqn, o_gqn), mtl::Arg::B(b.gkn, o_gqn),
+                           mtl::Arg::B(b.gwy_U), mtl::Arg::B(b.gwy_W), mtl::Arg::B(b.gwy_lg), mtl::Arg::B(b.gwy_M),
+                           mtl::Arg::B(b.go, o_gvc), mtl::Arg::V(ga)},
+                          G_HV * 4, 1, 128);
+                    }
                 } else {
                     D(P_(b.lgdn, gdn_scan_name(cx_->device_name(), sp.len), mtl::Constants().i(6, 0)),
                       {mtl::Arg::B(gst_of(sp.set, gi)), mtl::Arg::B(b.gqn, o_gqn), mtl::Arg::B(b.gkn, o_gqn),
@@ -1147,16 +1173,13 @@ bool Window::pc_chunk_multi(const std::vector<MultiSeg>& chunk_segs, int nT, std
                        mtl::Arg::B(b.go, o_gvc), mtl::Arg::V(ga)},
                       G_HV * 4, 1, 32 * 4);
                 }
-                if (b.fused)
-                    D(P_(b.lgdn, "gdn_post", mtl::Constants().i(7, G_GDNF), "gdn_post_f"),
-                      {mtl::Arg::B(b.go, o_gvc), mtl::Arg::B(b.yf, (size_t) sp.off * G_GDNF * 4 + (size_t) 4 * G_CONV),
-                       mtl::Arg::B(W_, T(bl + "ssm_norm.weight").offset), mtl::Arg::B(b.ygh, o_ygh), mtl::Arg::B(b.yg, o_gvc), mtl::Arg::V(ga)},
+                if (!gdn_post_done) {
+                    const mtl::Pipeline* post_p = b.fused ? P_(b.lgdn, "gdn_post", mtl::Constants().i(7, G_GDNF), "gdn_post_f")
+                                                          : P_(b.lgdn, "gdn_post");
+                    D(post_p, {mtl::Arg::B(b.go, o_gvc), z_arg, mtl::Arg::B(W_, T(bl + "ssm_norm.weight").offset),
+                               mtl::Arg::B(b.ygh, o_ygh), mtl::Arg::B(b.yg, o_gvc), mtl::Arg::V(ga)},
                       G_HV, sp.len, 128);
-                else
-                    D(P_(b.lgdn, "gdn_post"),
-                      {mtl::Arg::B(b.go, o_gvc), mtl::Arg::B(b.z, o_gvc), mtl::Arg::B(W_, T(bl + "ssm_norm.weight").offset),
-                       mtl::Arg::B(b.ygh, o_ygh), mtl::Arg::B(b.yg, o_gvc), mtl::Arg::V(ga)},
-                      G_HV, sp.len, 128);
+                }
             }
             rot16(b.ygh, G_ZV);
             gemm(b.ygh, b.Wout, b.bo, nT, N, G_ZV);

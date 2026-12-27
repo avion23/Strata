@@ -36,7 +36,9 @@ int main(int argc, char** argv) {
                 o = F((size_t)TMAX * HV * S);
     const size_t NCM = (TMAX + 31) / 32;
     mtl::Buffer cU = F((size_t)HV * NCM * 32 * S), cW = F((size_t)HV * NCM * 32 * S), clg = F((size_t)HV * NCM * 32),
-                cD = F((size_t)HV * NCM * 32 * S);
+                cD = F((size_t)HV * NCM * 32 * S), cM = F((size_t)HV * NCM * 32 * 32);
+    const int NF = CH + HV * S + 2 * HV;
+    mtl::Buffer yF = F((size_t)TMAX * NF);
     ref::Rng r(21);
     for (size_t i = 0; i < (size_t)TMAX * CH; ++i) qkv.as<float>()[i] = r.sym() * 2.0f;
     for (int i = 0; i < TMAX * HV; ++i) { al.as<float>()[i] = r.sym() * 3.0f; be.as<float>()[i] = r.sym() * 2.0f; }
@@ -204,6 +206,79 @@ int main(int argc, char** argv) {
                 std::printf("T %3d, scan CB %d: y rel %.2e (fp16 %.2e), state rel %.2e, history %s  %s\n", T, cb, ry,
                             std::sqrt(ryh / syh), rs, rh == 0 ? "exact" : "DIFFERS", ok ? "PASS" : "FAIL");
             }
+    if (!bench) {
+        // Verify gdn_cstate2_f (WY + fused gdn_post) is 0-ULP bit-identical to gdn_cstate2 + gdn_post
+        // for both separate z and fused-stride GDN_LD z.
+        mtl::Pipeline pcp2 = cx.pipeline(lib, "gdn_cprep2", mtl::Constants().i(6, 0));
+        mtl::Pipeline pcs2 = cx.pipeline(lib, "gdn_cstate2", mtl::Constants().i(6, 0));
+        mtl::Pipeline pcs2f = cx.pipeline(lib, "gdn_cstate2_f", mtl::Constants().i(6, 0));
+        mtl::Pipeline pcs2f_ld = cx.pipeline(lib, "gdn_cstate2_f", mtl::Constants().i(6, 0).i(7, NF));
+        mtl::Pipeline post_ld = cx.pipeline(lib, "gdn_post", mtl::Constants().i(7, NF));
+        std::printf("gdn_cstate2_f pipeline: max_threads %d (need 512), static_tg_mem %d B (<= 16384)\n",
+                    pcs2f.max_threads, pcs2f.static_tg_mem);
+        const bool lim_ok = pcs2f.max_threads >= 512 && pcs2f.static_tg_mem <= 16384;
+        fails += !lim_ok;
+        for (int t = 0; t < TMAX; ++t) {
+            std::copy(qkv.as<float>() + (size_t)t * CH, qkv.as<float>() + (size_t)(t + 1) * CH, yF.as<float>() + (size_t)t * NF);
+            std::copy(z.as<float>() + (size_t)t * HV * S, z.as<float>() + (size_t)(t + 1) * HV * S, yF.as<float>() + (size_t)t * NF + CH);
+            std::copy(al.as<float>() + (size_t)t * HV, al.as<float>() + (size_t)(t + 1) * HV, yF.as<float>() + (size_t)t * NF + CH + HV * S);
+            std::copy(be.as<float>() + (size_t)t * HV, be.as<float>() + (size_t)(t + 1) * HV, yF.as<float>() + (size_t)t * NF + CH + HV * S + HV);
+        }
+        for (int T : {1, 3, 32, 37, 300}) {
+            GdnPArgs a{(uint32_t)T, HK, HV, CH, 1e-6f, 1u};
+            const uint32_t nc = (uint32_t)((T + 31) / 32);
+            const size_t t32 = (size_t)nc * 32;
+            std::fill(qn.as<float>(), qn.as<float>() + t32 * HK * S, 0.0f);
+            std::fill(kn.as<float>(), kn.as<float>() + t32 * HK * S, 0.0f);
+            std::copy(h0.as<float>(), h0.as<float>() + CH * 3, hB.as<float>());
+            mtl::Dispatch dpre;
+            dpre.p = &pre;
+            dpre.args = {mtl::Arg::B(qkv), mtl::Arg::B(hB), mtl::Arg::B(cw), mtl::Arg::B(al), mtl::Arg::B(be), mtl::Arg::B(dt),
+                         mtl::Arg::B(sa), mtl::Arg::B(qn), mtl::Arg::B(kn), mtl::Arg::B(vc), mtl::Arg::B(gb), mtl::Arg::B(kq),
+                         mtl::Arg::B(hA2), mtl::Arg::V(a)};
+            dpre.grid[0] = HK + HV / 2; dpre.grid[1] = T; dpre.tg[0] = 256;
+            mtl::Dispatch dcp2;
+            dcp2.p = &pcp2;
+            dcp2.args = {mtl::Arg::B(qn), mtl::Arg::B(kn), mtl::Arg::B(vc), mtl::Arg::B(gb), mtl::Arg::B(cU), mtl::Arg::B(cW),
+                         mtl::Arg::B(clg), mtl::Arg::B(cM), mtl::Arg::V(a)};
+            dcp2.grid[0] = HV; dcp2.grid[1] = nc; dcp2.tg[0] = 256;
+            cx.run({dpre, dcp2});
+            // Unfused reference: gdn_cstate2 + gdn_post
+            std::copy(st0.as<float>(), st0.as<float>() + S * HV * S, stA.as<float>());
+            mtl::Dispatch dcs2;
+            dcs2.p = &pcs2;
+            dcs2.args = {mtl::Arg::B(stA), mtl::Arg::B(qn), mtl::Arg::B(kn), mtl::Arg::B(cU), mtl::Arg::B(cW), mtl::Arg::B(clg),
+                         mtl::Arg::B(cM), mtl::Arg::B(o), mtl::Arg::V(a)};
+            dcs2.grid[0] = HV * 4; dcs2.tg[0] = 128;
+            mtl::Dispatch dpost;
+            dpost.p = &post;
+            dpost.args = {mtl::Arg::B(o), mtl::Arg::B(z), mtl::Arg::B(gam), mtl::Arg::B(yh), mtl::Arg::B(yA), mtl::Arg::V(a)};
+            dpost.grid[0] = HV; dpost.grid[1] = T; dpost.tg[0] = 128;
+            cx.run({dcs2, dpost});
+            std::vector<uint16_t> yh_ref(yh.as<uint16_t>(), yh.as<uint16_t>() + (size_t)T * HV * S);
+            // Fused gdn_cstate2_f (separate z and GDN_LD z)
+            for (int ld_mode = 0; ld_mode < 2; ++ld_mode) {
+                std::copy(st0.as<float>(), st0.as<float>() + S * HV * S, stB.as<float>());
+                std::fill(yB.as<float>(), yB.as<float>() + (size_t)T * HV * S, 0.0f);
+                std::fill(yh.as<uint16_t>(), yh.as<uint16_t>() + (size_t)T * HV * S, (uint16_t)0);
+                mtl::Dispatch dcs2f;
+                dcs2f.p = ld_mode ? &pcs2f_ld : &pcs2f;
+                dcs2f.args = {mtl::Arg::B(stB), mtl::Arg::B(qn), mtl::Arg::B(kn), mtl::Arg::B(cU), mtl::Arg::B(cW), mtl::Arg::B(clg),
+                              mtl::Arg::B(cM), ld_mode ? mtl::Arg::B(yF, (size_t)4 * CH) : mtl::Arg::B(z), mtl::Arg::B(gam),
+                              mtl::Arg::B(yh), mtl::Arg::B(yB), mtl::Arg::V(a)};
+                dcs2f.grid[0] = HV; dcs2f.tg[0] = 512;
+                cx.run({dcs2f});
+                const bool eq_st = std::equal(stB.as<float>(), stB.as<float>() + S * HV * S, stA.as<float>());
+                const bool eq_y32 = std::equal(yB.as<float>(), yB.as<float>() + (size_t)T * HV * S, yA.as<float>());
+                const bool eq_yh = std::equal(yh.as<uint16_t>(), yh.as<uint16_t>() + (size_t)T * HV * S, yh_ref.begin());
+                const bool ok = eq_st && eq_y32 && eq_yh;
+                fails += !ok;
+                std::printf("T %3d, gdn_cstate2_f (%s) vs cstate2+post: state %s, y32 %s, yh %s  %s\n", T,
+                            ld_mode ? "GDN_LD" : "sep-z ", eq_st ? "0-ULP" : "DIFF", eq_y32 ? "0-ULP" : "DIFF",
+                            eq_yh ? "0-ULP" : "DIFF", ok ? "PASS" : "FAIL");
+            }
+        }
+    }
     if (fails || !bench) {
         std::printf("%s\n", fails ? "SOME FAILED" : "ALL PASS");
         return fails ? 1 : 0;

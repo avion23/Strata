@@ -787,3 +787,164 @@ kernel void gdn_cstate2(device float* state [[buffer(0)]], device const float* q
         for (int jt = 0; jt < 4; ++jt)
             simdgroup_store(st[rt][jt], state + ((32 * sg + 8 * rt) * hv + h) * S + j0 + 8 * jt, hv * S);
 }
+
+// ---- gdn_cstate2_f: gdn_cstate2 with gdn_post (RMSNorm + SiLU gate + fp16 ygh) fused into the epilogue.
+// One threadgroup per value head (grid h_v), 512 threads = 16 simdgroups (4 column blocks x 4 row blocks).
+// Reuses a single 16 KiB threadgroup buffer U16[32][128] across the 4 S-row bands, delta, intra-chunk product,
+// and the per-token 4-block RMSNorm sum-of-squares reduction; intermediate `o` never touches device memory.
+// Preserves exact kb accumulation order and gdn_post reduction tree -> 0-ULP bit-identical to gdn_cstate2 + gdn_post.
+kernel void gdn_cstate2_f(device float* state [[buffer(0)]], device const float* qn [[buffer(1)]],
+                          device const float* kn [[buffer(2)]], device const float* U [[buffer(3)]],
+                          device const float* W [[buffer(4)]], device const float* lgo [[buffer(5)]],
+                          device const float* Mo [[buffer(6)]], device const float* z [[buffer(7)]],
+                          device const float* gamma [[buffer(8)]], device half* yh [[buffer(9)]],
+                          device float* y32 [[buffer(10)]], constant GdnPArgs& a [[buffer(11)]],
+                          uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                          ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int S = 128;
+    threadgroup float U16[GC][S];
+    const int h = int(tg.x), hv = int(a.h_v), hkn = int(a.h_k), hk = h % hkn, T = int(a.n_tok);
+    const int NC = (T + GC - 1) / GC;
+    const int cb = int(sg) >> 2, rb = int(sg) & 3, j0 = cb * 32;
+    const int t_grp = int(sg) >> 2, c_blk = int(sg) & 3, col = c_blk * 32 + int(lane);
+    const float scale = 1.0f / sqrt(float(S));
+    const float gm = gamma[col];
+    simdgroup_float8x8 st[4][4];
+    for (int rt = 0; rt < 4; ++rt)
+        for (int jt = 0; jt < 4; ++jt)
+            simdgroup_load(st[rt][jt], state + (ulong(32 * rb + 8 * rt) * uint(hv) + uint(h)) * S + uint(j0 + 8 * jt), hv * S);
+    for (int c = 0; c < NC; ++c) {
+        const int t0 = c * GC, nb = min(GC, T - t0);
+        device const float* Uc = U + (ulong(h) * uint(NC) + uint(c)) * (GC * S);
+        device const float* Wc = W + (ulong(h) * uint(NC) + uint(c)) * (GC * S);
+        device const float* Mc = Mo + (ulong(h) * uint(NC) + uint(c)) * (GC * GC);
+        device const float* lg = lgo + (ulong(h) * uint(NC) + uint(c)) * GC;
+        // P1 = W S0 (acc1) and P2 = Q S0 (acc2), staging S0 in 4 x 32-row bands through U16[32][128]
+        simdgroup_float8x8 acc1[4], acc2[4];
+        for (int jt = 0; jt < 4; ++jt) {
+            acc1[jt] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            acc2[jt] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+        device const float* qrow = qn + (ulong(t0 + 8 * rb) * uint(hkn) + uint(hk)) * S;
+        for (int b = 0; b < 4; ++b) {
+            if (b > 0) threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (rb == b) {
+                for (int rt = 0; rt < 4; ++rt)
+                    for (int jt = 0; jt < 4; ++jt)
+                        simdgroup_store(st[rt][jt], &U16[8 * rt][j0 + 8 * jt], S);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (gdn_probe != 1) {
+#pragma clang loop unroll(full)
+                for (int kbl = 0; kbl < 4; ++kbl) {
+                    const int kb = 4 * b + kbl;
+                    simdgroup_float8x8 aw, aq, bs;
+                    simdgroup_load(aw, Wc + (8 * rb) * S + 8 * kb, S);
+                    simdgroup_load(aq, qrow + 8 * kb, hkn * S);
+                    for (int jt = 0; jt < 4; ++jt) {
+                        simdgroup_load(bs, &U16[8 * kbl][j0 + 8 * jt], S);
+                        simdgroup_multiply_accumulate(acc1[jt], aw, bs, acc1[jt]);
+                        simdgroup_multiply_accumulate(acc2[jt], aq, bs, acc2[jt]);
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Dl = U - W S0 in U16[32][128]
+        for (int jt = 0; jt < 4; ++jt)
+            simdgroup_store(acc1[jt], &U16[8 * rb][j0 + 8 * jt], S);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int idx = int(tid); idx < GC * S; idx += 512) {
+            const int t = idx >> 7, j = idx & 127;
+            U16[t][j] = t < nb ? Uc[t * S + j] - U16[t][j] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // intra = M delta (into acc1)
+        for (int jt = 0; jt < 4; ++jt) acc1[jt] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        if (gdn_probe != 2) {
+#pragma clang loop unroll(full)
+            for (int kb = 0; kb < 4; ++kb) {
+                simdgroup_float8x8 am, bd;
+                simdgroup_load(am, Mc + (8 * rb) * GC + 8 * kb, GC);
+                for (int jt = 0; jt < 4; ++jt) {
+                    simdgroup_load(bd, &U16[8 * kb][j0 + 8 * jt], S);
+                    simdgroup_multiply_accumulate(acc1[jt], am, bd, acc1[jt]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // S = G_L S + K^T delta' (in-place scaled Dl in U16)
+        const float lgl = lg[nb - 1], gl = exp(lgl);
+        if (gdn_probe != 4) {
+            for (int idx = int(tid); idx < GC * S; idx += 512) {
+                const int t = idx >> 7, j = idx & 127;
+                U16[t][j] = t < nb ? U16[t][j] * exp(lgl - lg[t]) : 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int rt = 0; rt < 4; ++rt)
+            for (int jt = 0; jt < 4; ++jt) {
+                st[rt][jt].thread_elements()[0] *= gl;
+                st[rt][jt].thread_elements()[1] *= gl;
+            }
+        if (gdn_probe != 3) {
+#pragma clang loop unroll(full)
+            for (int kb = 0; kb < 4; ++kb) {
+                simdgroup_float8x8 bd[4];
+                for (int jt = 0; jt < 4; ++jt) simdgroup_load(bd[jt], &U16[8 * kb][j0 + 8 * jt], S);
+                for (int rt = 0; rt < 4; ++rt) {
+                    simdgroup_float8x8 ak;
+                    simdgroup_load(ak, kn + (ulong(t0 + 8 * kb) * uint(hkn) + uint(hk)) * S + uint(32 * rb + 8 * rt), hkn * S, ulong2(0, 0), true);
+                    for (int jt = 0; jt < 4; ++jt) simdgroup_multiply_accumulate(st[rt][jt], ak, bd[jt], st[rt][jt]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Fused o + gdn_post epilogue (RMSNorm over 128 cols + SiLU gate + fp16 ygh)
+        if (gdn_probe != 4) {
+            for (int jt = 0; jt < 4; ++jt)
+                simdgroup_store(acc2[jt], &U16[8 * rb][j0 + 8 * jt], S);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float yv8[8];
+#pragma clang loop unroll(full)
+            for (int u = 0; u < 8; ++u) yv8[u] = U16[u * 4 + t_grp][col];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int jt = 0; jt < 4; ++jt)
+                simdgroup_store(acc1[jt], &U16[8 * rb][j0 + 8 * jt], S);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float ov8[8];
+#pragma clang loop unroll(full)
+            for (int u = 0; u < 8; ++u) {
+                const int t = u * 4 + t_grp;
+                ov8[u] = t < nb ? fma(exp(lg[t]), yv8[u], U16[t][col]) * scale : 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+            for (int u = 0; u < 8; ++u) {
+                const int t = u * 4 + t_grp;
+                if (t < nb) {
+                    const float ss = simd_sum(ov8[u] * ov8[u]);
+                    if (lane == 0) U16[t][c_blk] = ss;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+            for (int u = 0; u < 8; ++u) {
+                const int t = u * 4 + t_grp;
+                if (t < nb) {
+                    const float tot = (U16[t][0] + U16[t][1]) + (U16[t][2] + U16[t][3]);
+                    const float rs = rsqrt(tot / 128.0f + a.eps);
+                    const ulong i = ulong((t0 + t) * hv + h) * 128ul + ulong(col);
+                    const float zv = gdn_ld_on ? z[ulong(t0 + t) * ulong(GDN_LD) + ulong(h) * 128ul + ulong(col)] : z[i];
+                    const float yv = ((rs * ov8[u]) * gm) * (1.0f / (1.0f + exp(-zv)));
+                    yh[i] = half(yv);
+                    if (a.f32) y32[i] = yv;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    for (int rt = 0; rt < 4; ++rt)
+        for (int jt = 0; jt < 4; ++jt)
+            simdgroup_store(st[rt][jt], state + (ulong(32 * rb + 8 * rt) * uint(hv) + uint(h)) * S + uint(j0 + 8 * jt), hv * S);
+}

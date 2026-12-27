@@ -6,8 +6,10 @@
 //   gdn_layer_bench [--T 2048] [--reps 7] [--scan gdn_scanr_4]
 #include "mtl_rt.h"
 #include "ref_quant.h"
+#include "engine/geo.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,11 +17,17 @@
 #include <vector>
 
 namespace {
-constexpr int N = 2560, HK = 16, HV = 48, CH = 10240, ZD = 6144, S = 128, TQ6K = 14;
+constexpr int N = strata_metal::geo::N, HK = strata_metal::geo::HK, HV = strata_metal::geo::HV, CH = strata_metal::geo::CONV,
+              ZD = strata_metal::geo::ZV, S = strata_metal::geo::SS, TQ6K = 14;
 struct GemmArgs { int M, N, K, pad; };
 struct DqArgs { uint32_t n_in, n_out, row_bytes, perm; };
 struct GdnPArgs { uint32_t n_tok, h_k, h_v, channels; float eps; uint32_t f32; };
 double median(std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; }
+double pct(std::vector<double> v, double p) {
+    std::sort(v.begin(), v.end());
+    const size_t idx = (size_t)std::min<double>((double)(v.size() - 1), std::ceil(p * (double)v.size()) - 1.0);
+    return v[idx];
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -39,7 +47,7 @@ int main(int argc, char** argv) {
     auto fill_half = [&](mtl::Buffer& b, size_t n, float sc) {
         for (size_t i = 0; i < n; ++i) b.as<uint16_t>()[i] = ref::f32_to_f16(r.sym() * sc);
     };
-    const int rows[5] = {CH, ZD, 48, 48, N};   // qkv, z, alpha, beta, out
+    const int rows[5] = {CH, ZD, HV, HV, N};   // qkv, z, alpha, beta, out
     const int kin[5] = {N, N, N, N, ZD};
     mtl::Buffer mixh = cx.alloc(2 * (size_t)T * N), ygh = cx.alloc(2 * (size_t)T * ZD);
     fill_half(mixh, (size_t)T * N, 1.0f);
@@ -56,7 +64,7 @@ int main(int argc, char** argv) {
         // keep the fp16 scale of each Q6_K block sane (the last two bytes of a 210 byte block)
         for (size_t j = 0; j + 210 <= rb * rows[i]; j += 210) { qsrc[i].as<uint16_t>()[(j + 208) / 2] = ref::f32_to_f16(0.01f); }
     }
-    const int NF = CH + ZD + 48 + 48;
+    const int NF = CH + ZD + 2 * HV;
     mtl::Buffer WF = cx.alloc(2 * (size_t)NF * N), YF = cx.alloc(4 * (size_t)T * NF);
     fill_half(WF, (size_t)NF * N, 0.03f);
 
@@ -115,7 +123,7 @@ int main(int argc, char** argv) {
     std::printf("\n");
     // the four input GEMMs as the engine runs them, in order
     const double sep = timeit({gemm_d(mixh, Wh[0], Y[0], T, CH, N, 64, 64), gemm_d(mixh, Wh[1], Y[1], T, ZD, N, 64, 64),
-                               gemm_d(mixh, Wh[2], Y[2], T, 48, N, 64, 32), gemm_d(mixh, Wh[3], Y[3], T, 48, N, 64, 32)});
+                               gemm_d(mixh, Wh[2], Y[2], T, HV, N, 64, 32), gemm_d(mixh, Wh[3], Y[3], T, HV, N, 64, 32)});
     std::printf("== input projections: separate (engine tiles) %.3f ms, fused best %.3f ms\n", sep, best_f);
 
     // pre / scan / post
@@ -151,8 +159,8 @@ int main(int argc, char** argv) {
         for (int t = 0; t < T; ++t) {
             std::memcpy(YF.as<float>() + (size_t)t * NF, qkv.as<float>() + (size_t)t * CH, 4 * CH);
             std::memcpy(YF.as<float>() + (size_t)t * NF + CH, z.as<float>() + (size_t)t * ZD, 4 * ZD);
-            std::memcpy(YF.as<float>() + (size_t)t * NF + CH + ZD, al.as<float>() + (size_t)t * 48, 4 * 48);
-            std::memcpy(YF.as<float>() + (size_t)t * NF + CH + ZD + 48, be.as<float>() + (size_t)t * 48, 4 * 48);
+            std::memcpy(YF.as<float>() + (size_t)t * NF + CH + ZD, al.as<float>() + (size_t)t * HV, 4 * HV);
+            std::memcpy(YF.as<float>() + (size_t)t * NF + CH + ZD + HV, be.as<float>() + (size_t)t * HV, 4 * HV);
         }
         std::memset(h1.ptr, 0, 4 * CH * 3);
         cx.run({dpre, dscan, dpost});
@@ -164,7 +172,7 @@ int main(int argc, char** argv) {
         fpre.p = &preF; fpost.p = &postF;
         fpre.args[0] = mtl::Arg::B(YF, 0);
         fpre.args[3] = mtl::Arg::B(YF, 4 * (size_t)(CH + ZD));
-        fpre.args[4] = mtl::Arg::B(YF, 4 * (size_t)(CH + ZD + 48));
+        fpre.args[4] = mtl::Arg::B(YF, 4 * (size_t)(CH + ZD + HV));
         fpost.args[1] = mtl::Arg::B(YF, 4 * (size_t)CH);
         std::memset(qn.ptr, 0, rqn.size()); std::memset(vc.ptr, 0, rvc.size()); std::memset(gb.ptr, 0, rgb.size());
         std::memset(yh.ptr, 0, ryh.size()); std::memset(h1.ptr, 0, rh.size());
@@ -189,6 +197,76 @@ int main(int argc, char** argv) {
         const double new_l = dqall + best_f + tF + tscan + tout_best;
         std::printf("== layer: before %.3f ms, after (fused input GEMM %.3f, fused-stride pre+post %.3f, scan %.3f, out GEMM %.3f) %.3f ms = x%.3f\n",
                     base_l, best_f, tF, tscan, tout_best, new_l, base_l / new_l);
+    }
+
+    // ---- Interleaved ABBA GPU microbenchmarks (>= reps rounds of A B B A) for M4 Pro/Max optimizations ----
+    auto abba = [&](const char* label, const std::vector<mtl::Dispatch>& dsA, const std::vector<mtl::Dispatch>& dsB) {
+        const int rounds = std::max(reps, 11);
+        cx.warm(dsA, 0.2);
+        cx.warm(dsB, 0.2);
+        std::vector<double> ta, tb;
+        ta.reserve((size_t)rounds * 2);
+        tb.reserve((size_t)rounds * 2);
+        for (int i = 0; i < rounds; ++i) {
+            ta.push_back(cx.run(dsA) * 1e3);
+            tb.push_back(cx.run(dsB) * 1e3);
+            tb.push_back(cx.run(dsB) * 1e3);
+            ta.push_back(cx.run(dsA) * 1e3);
+        }
+        const double pa = pct(ta, 0.50), pb = pct(tb, 0.50);
+        const double p99a = pct(ta, 0.99), p99b = pct(tb, 0.99);
+        const double ma = *std::min_element(ta.begin(), ta.end()), mb = *std::min_element(tb.begin(), tb.end());
+        std::printf("ABBA %-42s (%d rds): A p50=%.3f p99=%.3f min=%.3f | B p50=%.3f p99=%.3f min=%.3f ms  (x%.3f)\n",
+                    label, rounds, pa, p99a, ma, pb, p99b, mb, pa / pb);
+    };
+
+    std::printf("== ABBA GDN fusion checks (geometry N=%d HV=%d T=%d)\n", N, HV, T);
+    {
+        // WY chunked gdn_cstate2 + gdn_post vs fused gdn_cstate2_f (fused-stride GDN_LD)
+        mtl::Pipeline postF = cx.pipeline(lgdn, "gdn_post", mtl::Constants().i(7, NF));
+        mtl::Dispatch dpostF = dpost;
+        dpostF.p = &postF;
+        dpostF.args[1] = mtl::Arg::B(YF, 4 * (size_t)CH);
+        const uint32_t nc = (uint32_t)((T + 31) / 32);
+        const size_t t32 = (size_t)nc * 32;
+        mtl::Buffer qn32 = cx.alloc(4 * t32 * HK * S), kn32 = cx.alloc(4 * t32 * HK * S);
+        std::memcpy(qn32.ptr, qn.ptr, 4 * (size_t)T * HK * S);
+        std::memcpy(kn32.ptr, kn.ptr, 4 * (size_t)T * HK * S);
+        mtl::Buffer cU = cx.alloc(4 * (size_t)HV * nc * 32 * S), cW = cx.alloc(4 * (size_t)HV * nc * 32 * S),
+                    clg = cx.alloc(4 * (size_t)HV * nc * 32), cM = cx.alloc(4 * (size_t)HV * nc * 32 * 32);
+        mtl::Pipeline pcp2 = cx.pipeline(lgdn, "gdn_cprep2", mtl::Constants().i(6, 0));
+        mtl::Pipeline pcs2 = cx.pipeline(lgdn, "gdn_cstate2", mtl::Constants().i(6, 0));
+        mtl::Pipeline pcs2f = cx.pipeline(lgdn, "gdn_cstate2_f", mtl::Constants().i(6, 0).i(7, NF));
+        mtl::Dispatch dcp2;
+        dcp2.p = &pcp2;
+        dcp2.args = {mtl::Arg::B(qn32), mtl::Arg::B(kn32), mtl::Arg::B(vc), mtl::Arg::B(gb), mtl::Arg::B(cU), mtl::Arg::B(cW),
+                     mtl::Arg::B(clg), mtl::Arg::B(cM), mtl::Arg::V(ga)};
+        dcp2.grid[0] = HV; dcp2.grid[1] = nc; dcp2.tg[0] = 256;
+        cx.run({dcp2});
+        mtl::Dispatch dcs2;
+        dcs2.p = &pcs2;
+        dcs2.args = {mtl::Arg::B(st), mtl::Arg::B(qn32), mtl::Arg::B(kn32), mtl::Arg::B(cU), mtl::Arg::B(cW), mtl::Arg::B(clg),
+                     mtl::Arg::B(cM), mtl::Arg::B(o), mtl::Arg::V(ga)};
+        dcs2.grid[0] = HV * 4; dcs2.tg[0] = 128;
+        mtl::Dispatch dcs2f;
+        dcs2f.p = &pcs2f;
+        dcs2f.args = {mtl::Arg::B(st), mtl::Arg::B(qn32), mtl::Arg::B(kn32), mtl::Arg::B(cU), mtl::Arg::B(cW), mtl::Arg::B(clg),
+                      mtl::Arg::B(cM), mtl::Arg::B(YF, 4 * (size_t)CH), mtl::Arg::B(gam), mtl::Arg::B(yh), mtl::Arg::B(y32),
+                      mtl::Arg::V(ga)};
+        dcs2f.grid[0] = HV; dcs2f.tg[0] = 512;
+        // Bit-exact check before timing
+        std::vector<float> st_init(st.as<float>(), st.as<float>() + (size_t)S * HV * S);
+        cx.run({dcs2, dpostF});
+        std::vector<float> st_ref(st.as<float>(), st.as<float>() + (size_t)S * HV * S);
+        std::vector<uint16_t> yh_ref(yh.as<uint16_t>(), yh.as<uint16_t>() + (size_t)T * HV * S);
+        std::memcpy(st.ptr, st_init.data(), 4 * st_init.size());
+        std::memset(yh.ptr, 0, 2 * yh_ref.size());
+        cx.run({dcs2f});
+        const bool wy_eq = std::memcmp(st.ptr, st_ref.data(), 4 * st_ref.size()) == 0 &&
+                           std::memcmp(yh.ptr, yh_ref.data(), 2 * yh_ref.size()) == 0;
+        std::printf("gdn_cstate2_f vs gdn_cstate2+post (GDN_LD, T=%d): %s\n", T, wy_eq ? "0-ULP EQUAL" : "DIFFERS");
+        abba("cstate2+post vs cstate2_f (GDN_LD)", {dcs2, dpostF}, {dcs2f});
+        abba("cprep2+cstate2+post vs cprep2+cstate2_f", {dcp2, dcs2, dpostF}, {dcp2, dcs2f});
     }
     return 0;
 }
