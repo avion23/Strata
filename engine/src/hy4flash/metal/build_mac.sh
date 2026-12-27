@@ -55,7 +55,7 @@ if [ "$T" = cpu ] || [ "$T" = all ]; then
     clang++ $QF -DSTRATA_QUANT_ARM_TIERS=1 -c $Q/$f.cpp -o $O/cpu/q_$f.o
   done
   for f in dot_neon act_neon; do
-    clang++ $QF -DSTRATA_QUANT_ARM_TIERS=1 -march=armv8.2-a+dotprod+fp16+i8mm -c $Q/arm/$f.cpp -o $O/cpu/q_$f.o
+    clang++ $QF -DSTRATA_QUANT_ARM_TIERS=1 -march=armv8.2-a+dotprod+fp16 -c $Q/arm/$f.cpp -o $O/cpu/q_$f.o
   done
   clang++ -std=c++20 -O2 -I$S/include -c $S/src/ngram/hy4_engram_reader.cpp -o $O/cpu/ngram.o
   clang++ -std=c++20 -O2 -I$S/include -c $S/src/hy4flash/metal/strata_reader_nozstd.cpp -o $O/cpu/reader.o
