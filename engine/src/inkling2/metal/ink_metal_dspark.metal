@@ -355,6 +355,18 @@ kernel void dspark_add_bias(
 
 // 10. Combine base_logits[slot_i, v] + bias_logits[v], apply softcap(30.0), and pick deterministic first-max argmax!
 //     Two-stage reduction: stage 1 (256 TGs x 256 threads) finds per-TG max; stage 2 (1 TG x 256 threads) writes tok_chain[slot_i]!
+static inline uint dsp_ord_key_f32(float f) {
+    const uint u = as_type<uint>(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return 0u; // all NaNs -> 0u (< -Inf 0x007fffffu)
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+static inline ulong dsp_pack_argmax(float f, uint idx) {
+    return (ulong(dsp_ord_key_f32(f)) << 32) | ulong(~idx);
+}
+static inline int dsp_unpack_argmax_idx(ulong packed) {
+    return packed == 0ul ? 0 : int(~uint(packed));
+}
+
 kernel void dspark_combine_argmax_s1(
     device const float* base_logits [[buffer(0)]],  // [V_unpadded] for slot_i
     device const float* bias_logits [[buffer(1)]],  // [V_unpadded]
@@ -364,36 +376,33 @@ kernel void dspark_combine_argmax_s1(
     constant float& cap             [[buffer(5)]],
     uint tg  [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float sh_v[256];
-    threadgroup int sh_i[256];
+    threadgroup ulong sh_p[256];
     const float inv_cap = 1.0f / cap;
-    float bv = -1e30f;
-    int bi = 0;
+    ulong bp = 0ul;
     const int stride = 256 * 256;
     for (int v = int(tg) * 256 + int(tid); v < V; v += stride) {
         const float val = cap * tanh(clamp((base_logits[v] + bias_logits[v]) * inv_cap, -15.0f, 15.0f));
-        if (val > bv || (val == bv && v < bi)) {
-            bv = val;
-            bi = v;
-        }
+        bp = max(bp, dsp_pack_argmax(val, uint(v)));
     }
-    sh_v[tid] = bv;
-    sh_i[tid] = bi;
+    sh_p[tid] = bp;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint s = 128; s > 0; s >>= 1) {
         if (tid < s) {
-            const float v1 = sh_v[tid + s];
-            const int i1 = sh_i[tid + s];
-            if (v1 > sh_v[tid] || (v1 == sh_v[tid] && i1 < sh_i[tid])) {
-                sh_v[tid] = v1;
-                sh_i[tid] = i1;
-            }
+            sh_p[tid] = max(sh_p[tid], sh_p[tid + s]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (tid == 0) {
-        part_val[tg] = sh_v[0];
-        part_idx[tg] = sh_i[0];
+        const ulong best = sh_p[0];
+        if (best == 0ul) {
+            part_val[tg] = as_type<float>(0x7fc00000u); // +qNaN -> key 0u
+            part_idx[tg] = -1;                          // ~uint(-1) == 0u -> packed 0ul
+        } else {
+            const uint k = uint(best >> 32);
+            const uint bits = k == 0u ? 0x7fc00000u : ((k & 0x80000000u) ? (k & 0x7fffffffu) : ~k);
+            part_val[tg] = as_type<float>(bits);
+            part_idx[tg] = dsp_unpack_argmax_idx(best);
+        }
     }
 }
 
@@ -403,23 +412,16 @@ kernel void dspark_combine_argmax_s2(
     device int* tok_chain        [[buffer(2)]],
     constant int& slot_i         [[buffer(3)]],
     uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float sh_v[256];
-    threadgroup int sh_i[256];
-    sh_v[tid] = part_val[tid];
-    sh_i[tid] = part_idx[tid];
+    threadgroup ulong sh_p[256];
+    sh_p[tid] = dsp_pack_argmax(part_val[tid], uint(part_idx[tid]));
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint s = 128; s > 0; s >>= 1) {
         if (tid < s) {
-            const float v1 = sh_v[tid + s];
-            const int i1 = sh_i[tid + s];
-            if (v1 > sh_v[tid] || (v1 == sh_v[tid] && i1 < sh_i[tid])) {
-                sh_v[tid] = v1;
-                sh_i[tid] = i1;
-            }
+            sh_p[tid] = max(sh_p[tid], sh_p[tid + s]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (tid == 0) tok_chain[slot_i] = sh_i[0];
+    if (tid == 0) tok_chain[slot_i] = dsp_unpack_argmax_idx(sh_p[0]);
 }
 
 // ============================================================================

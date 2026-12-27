@@ -1260,6 +1260,18 @@ kernel void ink_softcap_f32(
     }
 }
 
+static inline uint ink_ord_key_f32(float f) {
+    const uint u = as_type<uint>(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return 0u; // all NaNs -> 0u (< -Inf 0x007fffffu)
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+static inline ulong ink_pack_argmax(float f, uint idx) {
+    return (ulong(ink_ord_key_f32(f)) << 32) | ulong(~idx);
+}
+static inline int ink_unpack_argmax_idx(ulong packed) {
+    return packed == 0ul ? 0 : int(~uint(packed));
+}
+
 // Deterministic first-max argmax per row m in [0..M-1], V = 200058
 // grid (M, 1, 1), 256 threads
 kernel void ink_argmax_rows(
@@ -1268,33 +1280,21 @@ kernel void ink_argmax_rows(
     constant int& V            [[buffer(2)]],
     uint m   [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float sh_v[256];
-    threadgroup int sh_i[256];
+    threadgroup ulong sh_p[256];
     device const float* row = logits + (size_t)m * V;
-    float bv = -1e30f;
-    int bi = 0;
+    ulong bp = 0ul;
     for (int i = int(tid); i < V; i += 256) {
-        const float v = row[i];
-        if (v > bv || (v == bv && i < bi)) {
-            bv = v;
-            bi = i;
-        }
+        bp = max(bp, ink_pack_argmax(row[i], uint(i)));
     }
-    sh_v[tid] = bv;
-    sh_i[tid] = bi;
+    sh_p[tid] = bp;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint s = 128; s > 0; s >>= 1) {
         if (tid < s) {
-            const float v1 = sh_v[tid + s];
-            const int i1 = sh_i[tid + s];
-            if (v1 > sh_v[tid] || (v1 == sh_v[tid] && i1 < sh_i[tid])) {
-                sh_v[tid] = v1;
-                sh_i[tid] = i1;
-            }
+            sh_p[tid] = max(sh_p[tid], sh_p[tid + s]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (tid == 0) out_ids[m] = sh_i[0];
+    if (tid == 0) out_ids[m] = ink_unpack_argmax_idx(sh_p[0]);
 }
 
 // ============================================================================
