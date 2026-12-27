@@ -25,6 +25,7 @@ kernel void ds4_mm_gather(device const float* x [[buffer(0)]], constant ulong& l
     xs[(ulong) tgp.y * n_embd + c] = half(x[(ulong) idx[tgp.y] * ldx + c]);
 }
 
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 template <int F, int TM, int TN, int TK, int SG>
 kernel void ds4_mm_gu(device const uchar* W [[buffer(0)]], device const half* XS [[buffer(1)]], device half* HS [[buffer(2)]],
                       device const int4* tiles [[buffer(3)]], constant DsMmArgs& a [[buffer(4)]], constant uint& n_tiles [[buffer(5)]],
@@ -156,3 +157,4 @@ DS4_MM_INST(T_IQ2_XS, 17)
 DS4_MM_INST(T_IQ2_S, 22)
 DS4_MM_INST(T_IQ3_XXS, 18)
 DS4_MM_INST(T_Q1_0, 41)
+#endif
