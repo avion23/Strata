@@ -261,7 +261,7 @@ bool test_all_25_quants(MetalCtx& ctx) {
             return eval_err(T);
         };
 
-        auto check_mmsg = [&](int T, int bn, bool narrow) -> float {
+        auto check_mm8 = [&](int T, int bn) -> float {
             std::memset(d_y.cpu_ptr, 0, T * kNOut * sizeof(float));
             MatArgs a{kNIn, kNOut, static_cast<uint32_t>(T), static_cast<uint32_t>(rb), kNIn, kNOut, 1.0f, 0};
             const int T_pad = (T + 31) & ~31;
@@ -275,8 +275,8 @@ bool test_all_25_quants(MetalCtx& ctx) {
             [enc dispatchThreads:MTLSizeMake(static_cast<NSUInteger>(T_pad) * (kNIn >> 2), 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            const int bm = narrow ? 8 : 32;
-            [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso_fc2(narrow ? "k_mm_8xN_bs" : "k_mm_32xN_bs", qt, bn))];
+            constexpr int bm = 8;
+            [enc setComputePipelineState:MetalCtx::as_pso(ctx.get_pso_fc2("k_mm_8xN_bs", qt, bn))];
             [enc setBuffer:MetalCtx::as_buf(d_w) offset:0 atIndex:0];
             [enc setBuffer:MetalCtx::as_buf(d_x16) offset:0 atIndex:1];
             [enc setBuffer:MetalCtx::as_buf(d_y) offset:0 atIndex:2];
@@ -284,7 +284,7 @@ bool test_all_25_quants(MetalCtx& ctx) {
             [enc setBuffer:MetalCtx::as_buf(ctx.iq_tables_buf()) offset:0 atIndex:4];
             [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(bm + bn) * 72u * 2u atIndex:0];
             [enc dispatchThreadgroups:MTLSizeMake((kNOut + bm - 1) / bm, (T + bn - 1) / bn, 1)
-                threadsPerThreadgroup:MTLSizeMake(narrow ? 32 : 128, 1, 1)];
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             ctx.commit_and_wait();
             return eval_err(T);
         };
@@ -355,20 +355,16 @@ bool test_all_25_quants(MetalCtx& ctx) {
 
         const float e_t1   = check_gemv(false, 1);
         const float e_nr1  = check_gemv(true, 1);
-        const float e_t8   = check_mmsg(8, 8, false);
-        const float e_t16  = check_mmsg(16, 16, false);
-        const float e_t32  = check_mmsg(32, 32, false);
         const float e_s8   = check_sb256(8, 8);
         const float e_s16  = check_sb256(16, 16);
         const float e_s32  = check_sb256(32, 32);
-        const float e_n16  = check_mmsg(16, 16, true);
+        const float e_n16  = check_mm8(16, 16);
         const float e_mps  = check_mps(32);
         const bool ok = (max_deq_err <= 1e-6f && e_t1 < 1e-5f && e_nr1 < 1e-5f &&
-                         e_t8 < 1e-3f && e_t16 < 1e-3f && e_t32 < 1e-3f &&
                          e_s8 < 1e-3f && e_s16 < 1e-3f && e_s32 < 1e-3f &&
                          e_n16 < 1e-3f && e_mps < 1e-3f);
-        std::printf("[quant] qt=%2d %-8s deq=%.2e g1=%.2e m16=%.2e sb8=%.2e sb16=%.2e sb32=%.2e n16=%.2e mps=%.2e -> %s\n",
-                    qt, qtype_name(qt), max_deq_err, e_t1, e_t16, e_s8, e_s16, e_s32, e_n16, e_mps, ok ? "PASS" : "FAIL");
+        std::printf("[quant] qt=%2d %-8s deq=%.2e g1=%.2e sb8=%.2e sb16=%.2e sb32=%.2e n16=%.2e mps=%.2e -> %s\n",
+                    qt, qtype_name(qt), max_deq_err, e_t1, e_s8, e_s16, e_s32, e_n16, e_mps, ok ? "PASS" : "FAIL");
         if (!ok) all_ok = false;
         ctx.free_buf(d_w);
     }

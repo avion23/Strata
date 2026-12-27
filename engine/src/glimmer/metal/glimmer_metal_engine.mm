@@ -320,24 +320,6 @@ inline size_t kv_token_bytes(int n_kv, int head_dim, bool is_q8) noexcept {
     return is_q8 ? (nv + (nv >> 5) * 2u) : (nv * 2u);
 }
 
-uint64_t fnv1a_file_hash(const std::string& path, bool& ok) {
-    ok = false;
-    std::ifstream f(path, std::ios::binary);
-    if (!f) return 0;
-    uint64_t h = 14695981039346656037ULL;
-    char buf[65536];
-    while (f) {
-        f.read(buf, sizeof(buf));
-        std::streamsize n = f.gcount();
-        for (std::streamsize i = 0; i < n; ++i) {
-            h ^= static_cast<uint8_t>(buf[i]);
-            h *= 1099511628211ULL;
-        }
-    }
-    ok = true;
-    return h;
-}
-
 float probe_nvfp4_scale_gguf(const GgufReader& gm, const std::string& weight_name) {
     std::vector<std::string> candidates;
     candidates.push_back(weight_name + ".scale");
@@ -896,14 +878,11 @@ struct GlimmerEngine::Impl {
         const size_t max_in_dim = std::max(I, df_cfg.enabled ? (df_cfg.target_layers.size() * H) : H);
         x_f16_buf = ctx.alloc_shared((T + 32u) * max_in_dim * sizeof(uint16_t));
 
-        // Gate 254 MiB FP16 weight dequant scratch + 41 MiB Split-K scratch on >= 24 GiB UMA Macs
+        // Gate 254 MiB FP16 weight dequant scratch on >= 24 GiB UMA Macs; splitk_buf is allocated lazily if TILE_Q8_16 is active
         if (ctx.caps().phys_mem_bytes >= (24ULL << 30)) {
             max_w_f16_elems = H * I; // 6656 * 19968 = 132,907,008 halves (~253.5 MiB)
             w_f16_buf = ctx.alloc_shared(max_w_f16_elems * sizeof(uint16_t));
             use_mps_prefill = w_f16_buf.valid();
-            splitk_floats = 8u * 16u * std::max(I, H) * 2u; // covers 8x16x19968 (~20 MiB) & 4x32x19968
-            splitk_buf = ctx.alloc_shared(splitk_floats * sizeof(float));
-            if (!splitk_buf.valid()) splitk_floats = 0;
         }
 
         const size_t sp_rows = static_cast<size_t>(std::max(64, n_batch_slots));
@@ -1086,6 +1065,14 @@ struct GlimmerEngine::Impl {
             if (batch.size() >= 16u) flush_batch();
         }
         flush_batch();
+
+        if (total_tiled > 0 && !splitk_buf.valid()) {
+            const size_t H = static_cast<size_t>(cfg.n_embd);
+            const size_t I = static_cast<size_t>(cfg.n_ff);
+            const size_t floats = 8u * 16u * std::max(I, H) * 2u; // covers 8x16x19968 (~20 MiB) & 4x32x19968
+            splitk_buf = ctx.alloc_shared(floats * sizeof(float));
+            splitk_floats = splitk_buf.valid() ? floats : 0;
+        }
 
         const double dt = now_sec() - t0;
         std::fprintf(stderr,
