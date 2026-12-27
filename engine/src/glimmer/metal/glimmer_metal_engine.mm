@@ -320,6 +320,24 @@ inline size_t kv_token_bytes(int n_kv, int head_dim, bool is_q8) noexcept {
     return is_q8 ? (nv + (nv >> 5) * 2u) : (nv * 2u);
 }
 
+uint64_t fnv1a_file_hash(const std::string& path, bool& ok) {
+    ok = false;
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return 0;
+    uint64_t h = 14695981039346656037ULL;
+    char buf[65536];
+    while (f) {
+        f.read(buf, sizeof(buf));
+        std::streamsize n = f.gcount();
+        for (std::streamsize i = 0; i < n; ++i) {
+            h ^= static_cast<uint8_t>(buf[i]);
+            h *= 1099511628211ULL;
+        }
+    }
+    ok = true;
+    return h;
+}
+
 float probe_nvfp4_scale_gguf(const GgufReader& gm, const std::string& weight_name) {
     std::vector<std::string> candidates;
     candidates.push_back(weight_name + ".scale");
@@ -497,7 +515,7 @@ struct GlimmerEngine::Impl {
     MetalBuf ffn_g_buf, ffn_u_buf;
     MetalBuf x_f16_buf;     // [(max_work_T + 32), max_in_dim] half scratch for k_mm_sg & MPS
     MetalBuf w_f16_buf;     // Reusable FP16 weight scratch (~254 MiB on >=24 GiB UMA) for MPS prefill
-    MetalBuf splitk_buf;    // Reusable Split-K partial sums (~41 MiB on >=24 GiB UMA) for TILE_Q8_16
+    MetalBuf splitk_buf;    // Reusable Split-K partial sums (~20-41 MiB, lazy-allocated on >=48 GiB UMA when TILE_Q8_16 is active)
     size_t splitk_floats = 0;
     size_t max_w_f16_elems = 0;
     bool use_mps_prefill = false;
@@ -977,7 +995,12 @@ struct GlimmerEngine::Impl {
         });
 
         const size_t max_ws = static_cast<size_t>(static_cast<double>(ctx.caps().rec_working_set_bytes) * 0.78);
-        size_t budget = (max_ws > ctx.total_allocated_bytes()) ? (max_ws - ctx.total_allocated_bytes()) : 0u;
+        const size_t splitk_need_floats = prefer_tile_q816
+            ? (8u * 16u * std::max<size_t>(static_cast<size_t>(cfg.n_ff), static_cast<size_t>(cfg.n_embd)) * 2u)
+            : 0u;
+        const size_t splitk_need_bytes = splitk_need_floats * sizeof(float);
+        const size_t reserved_bytes = ctx.total_allocated_bytes() + splitk_need_bytes;
+        size_t budget = (max_ws > reserved_bytes) ? (max_ws - reserved_bytes) : 0u;
         const double t0 = now_sec();
 
         struct PendingSwap {
@@ -1066,12 +1089,18 @@ struct GlimmerEngine::Impl {
         }
         flush_batch();
 
-        if (total_tiled > 0 && !splitk_buf.valid()) {
-            const size_t H = static_cast<size_t>(cfg.n_embd);
-            const size_t I = static_cast<size_t>(cfg.n_ff);
-            const size_t floats = 8u * 16u * std::max(I, H) * 2u; // covers 8x16x19968 (~20 MiB) & 4x32x19968
-            splitk_buf = ctx.alloc_shared(floats * sizeof(float));
-            splitk_floats = splitk_buf.valid() ? floats : 0;
+        if (total_tiled > 0 && !splitk_buf.valid() && splitk_need_floats > 0u) {
+            try {
+                splitk_buf = ctx.alloc_shared(splitk_need_bytes);
+                splitk_floats = splitk_buf.valid() ? splitk_need_floats : 0u;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[glimmer-metal] splitk_buf alloc failed (%s); falling back to n_splits=1\n", e.what());
+                splitk_buf = MetalBuf{};
+                splitk_floats = 0u;
+            } catch (...) {
+                splitk_buf = MetalBuf{};
+                splitk_floats = 0u;
+            }
         }
 
         const double dt = now_sec() - t0;
