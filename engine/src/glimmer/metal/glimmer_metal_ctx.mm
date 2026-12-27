@@ -204,12 +204,20 @@ MetalCtx::MetalCtx() : impl_(std::make_unique<Impl>()) {
 MetalCtx::~MetalCtx() {
     if (!impl_) return;
     @autoreleasepool {
-        try {
-            wait_idle();
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "[glimmer-metal] ~MetalCtx wait_idle error: %s\n", e.what());
-        } catch (...) {
-            std::fprintf(stderr, "[glimmer-metal] ~MetalCtx wait_idle unknown error\n");
+        // Abandon any uncommitted encoder/command buffer; committing half-encoded work during stack
+        // unwinding can execute dispatches against unretained MTLBuffers already freed by ScopedMetalBuf.
+        if (impl_->cur_enc) {
+            [impl_->cur_enc endEncoding];
+            impl_->cur_enc = nil;
+        }
+        impl_->cur_cb = nil;
+        if (impl_->last_cb) {
+            [impl_->last_cb waitUntilCompleted];
+            if (impl_->last_cb.status == MTLCommandBufferStatusError) {
+                std::fprintf(stderr, "[glimmer-metal] ~MetalCtx last_cb error: %s\n",
+                             impl_->last_cb.error ? impl_->last_cb.error.localizedDescription.UTF8String : "unknown");
+            }
+            impl_->last_cb = nil;
         }
         try {
             flush_binary_archive();
