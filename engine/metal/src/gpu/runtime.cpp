@@ -427,10 +427,11 @@ void* buffer_for_cpu_impl(const void* cpu, size_t bytes, size_t* off) {
     auto ic = r.by_cpu.upper_bound((uintptr_t) cpu);
     if (ic == r.by_cpu.begin()) return nullptr;
     --ic;
-    const Alloc& a = r.by_gpu[ic->second];
-    if ((uintptr_t) cpu < ic->first || (uintptr_t) cpu + bytes > ic->first + a.bytes) return nullptr;
+    auto ig = r.by_gpu.find(ic->second);
+    if (ig == r.by_gpu.end() || (uintptr_t) cpu < ic->first || (uintptr_t) cpu + bytes > ic->first + ig->second.bytes)
+        return nullptr;
     *off = (uintptr_t) cpu - ic->first;
-    return (void*) a.buf;
+    return (void*) ig->second.buf;
 }
 
 MTL::ResidencySet* residency_set_impl() { return rt().rs; }
