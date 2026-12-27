@@ -231,8 +231,8 @@ MetalBuf MetalCtx::try_alloc_shared(size_t bytes, bool zero_init) noexcept {
             if (!buf) return MetalBuf{};
             void* cpu = buf.contents;
             if (zero_init && cpu) std::memset(cpu, 0, alloc_sz);
+            impl_->live_bufs.insert((__bridge void*)buf);
             void* retained = (__bridge_retained void*)buf;
-            impl_->live_bufs.insert(retained);
             total_alloc_bytes_ += alloc_sz;
             return MetalBuf{retained, cpu, alloc_sz};
         }

@@ -1007,7 +1007,7 @@ struct GlimmerEngine::Impl {
 
         struct PendingSwap {
             Cand* c;
-            MetalBuf dst;
+            ScopedMetalBuf dst;
             int old_qt;
             uint32_t old_rb;
             size_t old_bytes;
@@ -1023,7 +1023,7 @@ struct GlimmerEngine::Impl {
             ctx.commit_and_wait();
             for (auto& ps : batch) {
                 ctx.free_buf(ps.c->mat->buf);
-                ps.c->mat->buf = ps.dst;
+                ps.c->mat->buf = ps.dst.release();
                 ps.c->mat->qtype = ps.c->dst_qt;
                 ps.c->mat->row_bytes = ps.c->new_rb;
                 repacked_entries.push_back(MetalRepackEntry{
@@ -1055,7 +1055,7 @@ struct GlimmerEngine::Impl {
             }
             if (c.delta_bytes > budget) continue;
             if (batch.empty()) ctx.begin_cmd();
-            MetalBuf dst = ctx.try_alloc_shared(c.new_bytes, false);
+            ScopedMetalBuf dst(ctx, ctx.try_alloc_shared(c.new_bytes, false));
             if (!dst.valid()) {
                 flush_batch();
                 break;
@@ -1067,7 +1067,7 @@ struct GlimmerEngine::Impl {
                 id<MTLComputePipelineState> pso = MetalCtx::as_pso(ctx.get_pso_fc1("k_repack_to_tile_q816", c.mat->qtype));
                 [enc setComputePipelineState:pso];
                 [enc setBuffer:MetalCtx::as_buf(c.mat->buf) offset:0 atIndex:0];
-                [enc setBuffer:MetalCtx::as_buf(dst) offset:0 atIndex:1];
+                [enc setBuffer:MetalCtx::as_buf(dst.get()) offset:0 atIndex:1];
                 [enc setBytes:&ta length:sizeof(ta) atIndex:2];
                 [enc setBuffer:MetalCtx::as_buf(ctx.iq_tables_buf()) offset:0 atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(c.mat->n_out >> 4),
@@ -1078,14 +1078,14 @@ struct GlimmerEngine::Impl {
                 id<MTLComputePipelineState> pso = MetalCtx::as_pso(ctx.get_pso_fc1("k_repack_iq_to_rp", c.mat->qtype));
                 [enc setComputePipelineState:pso];
                 [enc setBuffer:MetalCtx::as_buf(c.mat->buf) offset:0 atIndex:0];
-                [enc setBuffer:MetalCtx::as_buf(dst) offset:0 atIndex:1];
+                [enc setBuffer:MetalCtx::as_buf(dst.get()) offset:0 atIndex:1];
                 [enc setBytes:&nsb length:sizeof(nsb) atIndex:2];
                 [enc setBuffer:MetalCtx::as_buf(ctx.iq_tables_buf()) offset:0 atIndex:3];
                 [enc dispatchThreads:MTLSizeMake(nsb, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
 
             const size_t old_bytes = static_cast<size_t>(c.mat->row_bytes) * static_cast<size_t>(c.mat->n_out);
-            batch.push_back(PendingSwap{&c, dst, c.mat->qtype, c.mat->row_bytes, old_bytes});
+            batch.push_back(PendingSwap{&c, std::move(dst), c.mat->qtype, c.mat->row_bytes, old_bytes});
             budget = (budget >= c.delta_bytes) ? (budget - c.delta_bytes) : 0u;
             if (batch.size() >= 16u) flush_batch();
         }
