@@ -463,25 +463,20 @@ kernel void ds4_moe_sort_count(device const int* idx [[buffer(0)]], constant uin
                                device int* bounds [[buffer(4)]], uint slot [[threadgroup_position_in_grid]],
                                uint tid [[thread_index_in_threadgroup]]) {
     threadgroup int warp_n[8];
-    threadgroup int base_s;
-    const uint wp = tid / 32u, lane = tid % 32u;
-    if (tid == 0u) base_s = 0;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint n = T * kk;
+    const uint wp = tid >> 5, n = T * kk;
+    int hits = 0;
     for (uint q = tid; q < n; q += 256u) {
         const uint t = q / kk, i = q - t * kk;
-        const bool hit = vs[idx[t * 8u + i]] == int(slot);
-        // one vote a warp: the running offset needs each warp's count, accumulated in slot order
-        const int wtot = ds4_warp_total(hit);
-        if ((tid % 32u) == 0u) warp_n[wp] = wtot;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        hits += int(vs[idx[t * 8u + i]] == int(slot));
+    }
+    const int wtot = simd_sum(hits);
+    if ((tid & 31u) == 0u) warp_n[wp] = wtot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
         int total = 0;
         for (uint w = 0; w < 8u; ++w) total += warp_n[w];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0u) base_s += total;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        bounds[slot + 1] = total;
     }
-    if (tid == 0u) bounds[slot + 1] = base_s;
 }
 
 kernel void ds4_moe_sort_fill(device const int* idx [[buffer(0)]], constant uint& T [[buffer(1)]],
@@ -490,16 +485,19 @@ kernel void ds4_moe_sort_fill(device const int* idx [[buffer(0)]], constant uint
                               device int* pos [[buffer(6)]], uint slot [[threadgroup_position_in_grid]],
                               uint tid [[thread_index_in_threadgroup]]) {
     threadgroup int warp_n[8];
-    threadgroup int base_s;
-    const uint wp = tid / 32u, lane = tid % 32u;
-    if (tid == 0u) base_s = bounds[slot];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint n = T * kk;
-    for (uint q = tid; q < n; q += 256u) {
-        const uint t = q / kk, i = q - t * kk;
-        const bool hit = vs[idx[t * 8u + i]] == int(slot);
+    const uint wp = tid >> 5, n = T * kk;
+    int base_s = bounds[slot];
+    for (uint q0 = 0u; q0 < n; q0 += 256u) {
+        const uint q = q0 + tid;
+        uint t = 0u, i = 0u;
+        bool hit = false;
+        if (q < n) {
+            t = q / kk;
+            i = q - t * kk;
+            hit = vs[idx[t * 8u + i]] == int(slot);
+        }
         const int wpre = ds4_warp_prefix(hit), wtot = ds4_warp_total(hit);
-        if ((tid % 32u) == 0u) warp_n[wp] = wtot;
+        if ((tid & 31u) == 0u) warp_n[wp] = wtot;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         int before = 0, total = 0;
         for (uint w = 0; w < 8u; ++w) { if (w < wp) before += warp_n[w]; total += warp_n[w]; }
@@ -508,9 +506,8 @@ kernel void ds4_moe_sort_fill(device const int* idx [[buffer(0)]], constant uint
             row_tok[r] = int(t);
             pos[t * 8u + i] = r;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0u) base_s += total;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        base_s += total;
+        if (q0 + 256u < n) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
