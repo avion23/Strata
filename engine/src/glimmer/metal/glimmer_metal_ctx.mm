@@ -186,8 +186,8 @@ MetalCtx::MetalCtx() : impl_(new Impl()) {
 MetalCtx::~MetalCtx() {
     @autoreleasepool {
         if (impl_) {
-            wait_idle();
-            flush_binary_archive();
+            try { wait_idle(); } catch (...) {}
+            try { flush_binary_archive(); } catch (...) {}
             for (void* raw : impl_->live_bufs) {
                 id<MTLBuffer> b = (__bridge_transfer id<MTLBuffer>)raw;
                 (void)b;

@@ -1109,7 +1109,12 @@ struct GlimmerEngine::Impl {
                 if (!ti) continue;
                 MetalBuf compact = ctx.alloc_shared(it->orig_bytes, false);
                 if (!compact.valid()) break;
-                gm.read_tensor_slice(shard_idx, *ti, 0, compact.cpu_ptr, it->orig_bytes);
+                try {
+                    gm.read_tensor_slice(shard_idx, *ti, 0, compact.cpu_ptr, it->orig_bytes);
+                } catch (...) {
+                    ctx.free_buf(compact);
+                    break;
+                }
                 ctx.free_buf(it->mat->buf);
                 it->mat->buf = compact;
                 it->mat->qtype = it->orig_qtype;
