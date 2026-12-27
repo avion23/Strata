@@ -35,7 +35,7 @@ float h16(float v) { return ref::f16_to_f32(ref::f32_to_f16(v)); }
 
 int main(int argc, char** argv) {
     int gu = ref::Q2_0, dn = ref::Q2_0, T = 256, TM = 16, TN = 64, TK = 64, SG = 2, DTN = -1, DTK = -1, DSG = -1;
-    bool bench = false, v2 = false, v3 = false, v4 = false, v5 = false, v6 = false, tile_given = false;
+    bool bench = false, v2 = false, v3 = false, v4 = false, v5 = false, v6 = false, v6tg = false, tile_given = false;
     bool m8_tail = false;
     int MS = 1, NE_ARG = 0;
     for (int i = 1; i < argc; ++i) {
@@ -54,6 +54,7 @@ int main(int argc, char** argv) {
         else if (a == "--v3") v2 = v3 = true;   // v2's gather + the register-operand GEMMs (TN per simdgroup)
         else if (a == "--v4") { v2 = v3 = v4 = true; MS = std::atoi(argv[++i]); }   // mm_gu4 with MS 16-row subtiles
         else if (a == "--v6") { v2 = v3 = true; v6 = true; MS = std::atoi(argv[++i]); }   // mm_gu6 / mm_down6 / mm_scan6: groups of MS 16-row subtiles
+        else if (a == "--v6tg") { v2 = true; v6 = v6tg = true; MS = std::atoi(argv[++i]); }   // mm_gu6_tg / mm_down6_tg: M1-M4 threadgroup-staged ragged tiles
         else if (a == "--v5") { v2 = v3 = true; v5 = true; }   // mm_gu5 (weight blocks staged in threadgroup memory)
     }
     if (bench && T == 256) T = 2048;
@@ -62,10 +63,11 @@ int main(int argc, char** argv) {
     if (!v2 && gu == ref::IQ4_XS) { v2 = true; std::printf("note: IQ4_XS gate/up has no v1 kernel (the engine does not use v1): running v2\n"); }
     if (v4) TM = 16 * MS;   // the plan's tile height; mm_gu4's name carries MS instead
     if (v6) TM = 16;   // ragged tiles: the padding is 16 rows, the group size is MS
+    if (v6tg && !tile_given) { TN = 32; TK = 128; SG = 4; if (DTN < 0) { DTN = 64; DTK = 128; DSG = 4; } }
     // plain --v2 without --tile: the tile the engine picks for these two types, so this run covers what the engine
     // actually dispatches.  It did not, and the engine's gate/up grid was the constant N_FF / 64 while the K-quants'
     // tile writes 16 columns per threadgroup: a parity run over the real pairing is what was missing (src/moe_tiles.h).
-    if (v2 && !v3 && !tile_given) {
+    if (v2 && !v3 && !v6tg && !tile_given) {
         const strata::metal_engine::MoeTile gt = strata::metal_engine::gu2_tile(gu);
         const strata::metal_engine::MoeTile dt = strata::metal_engine::dn2_tile(dn);
         int tm = 0, tn = 0, tk = 0, sg = 0, dtm = 0, dtn = 0, dtk = 0, dsg = 0;
@@ -140,19 +142,19 @@ int main(int argc, char** argv) {
     if (v6) {   // the ragged-tile kernels: names carry MS, TN, TK, SG (TM is the plan's 16-row padding)
         const std::string tl6 = std::to_string(MS) + "_" + std::to_string(TN) + "_" + std::to_string(TK) + "_" + std::to_string(SG);
         const std::string dtl6 = std::to_string(MS) + "_" + std::to_string(DTN) + "_" + std::to_string(DTK) + "_" + std::to_string(DSG);
-        v6_gu = "mm_gu6_" + std::to_string(gu) + "_" + tl6;
-        v6_dn = "mm_down6_" + std::to_string(dn) + "_" + dtl6;
+        v6_gu = (v6tg ? "mm_gu6_tg_" : "mm_gu6_") + std::to_string(gu) + "_" + tl6;
+        v6_dn = (v6tg ? "mm_down6_tg_" : "mm_down6_") + std::to_string(dn) + "_" + dtl6;
         // v7: MM_V7GU / MM_V7DN = TN -> the row-split kernels, MS simdgroups, grid x = N / TN
         if (V7GU) v6_gu = "mm_gu7_" + std::to_string(gu) + "_" + std::to_string(MS) + "_" + std::to_string(V7GU);
         if (V7DN) v6_dn = "mm_down7_" + std::to_string(dn) + "_" + std::to_string(MS) + "_" + std::to_string(V7DN);
     }
-    mtl::Pipeline pgu = v6 ? cx.pipeline(lib, v6_gu, mtl::Constants().b(7, k4).i(5, std::getenv("MM_PROBE") ? std::atoi(std::getenv("MM_PROBE")) : 0)) : v5 ? cx.pipeline(lib, "mm_gu5_" + std::to_string(gu) + "_" + std::to_string(TN) + "_" + std::to_string(SG),
+    mtl::Pipeline pgu = v6tg ? cx.pipeline(lib, v6_gu) : v6 ? cx.pipeline(lib, v6_gu, mtl::Constants().b(7, k4).i(5, std::getenv("MM_PROBE") ? std::atoi(std::getenv("MM_PROBE")) : 0)) : v5 ? cx.pipeline(lib, "mm_gu5_" + std::to_string(gu) + "_" + std::to_string(TN) + "_" + std::to_string(SG),
                                          mtl::Constants().b(7, k4))
                       : v4 ? cx.pipeline(lib, "mm_gu4_" + std::to_string(gu) + "_" + std::to_string(MS) + tl.substr(tl.find('_')),
                                          mtl::Constants().b(7, k4).i(5, std::getenv("MM_PROBE") ? std::atoi(std::getenv("MM_PROBE")) : 0))
                       : v3 ? cx.pipeline(lib, "mm_gu3_" + std::to_string(gu) + "_" + tl, mtl::Constants().b(7, k4).i(5, std::getenv("MM_PROBE") ? std::atoi(std::getenv("MM_PROBE")) : 0).b(23, std::getenv("QUANT_CTAB") != nullptr))
                            : cx.pipeline(lib, (v2 ? "mm_gu2_" : "mm_gu_") + std::to_string(gu) + "_" + tl, probe),
-                  pdn = v6 ? cx.pipeline(lib, v6_dn, mtl::Constants().b(7, k4).i(5, std::getenv("MM_PROBE") ? std::atoi(std::getenv("MM_PROBE")) : 0)) : v3 ? cx.pipeline(lib, "mm_down3_" + std::to_string(dn) + "_" + dtl, mtl::Constants().b(7, k4))
+                  pdn = v6tg ? cx.pipeline(lib, v6_dn) : v6 ? cx.pipeline(lib, v6_dn, mtl::Constants().b(7, k4).i(5, std::getenv("MM_PROBE") ? std::atoi(std::getenv("MM_PROBE")) : 0)) : v3 ? cx.pipeline(lib, "mm_down3_" + std::to_string(dn) + "_" + dtl, mtl::Constants().b(7, k4))
                            : cx.pipeline(lib, (v2 ? "mm_down2_" : "mm_down_") + std::to_string(dn) + "_" + (v2 ? dtl : tl), tail),
                   pgat = cx.pipeline(lib, "mm_gather");
     // the two grids mm_scan publishes for the GEMMs of one layer: the tile's TN (and, for v3, its SG) decides them

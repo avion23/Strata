@@ -135,14 +135,13 @@ bool Window::pc_setup(int C) {
                 if ((vg || vd) && vms_ok) { b.v7gu = vg; b.v7dn = vd; b.ms = vms; }
             }
         }
-    } else if (!sx_on_ && cx_->supports_metal4() && !(std::getenv("STRATA_PROMPT_V6TG") && std::string(std::getenv("STRATA_PROMPT_V6TG")) == "0")) {
+    } else if (!sx_on_ && cx_->supports_metal4() && (N % 128 == 0) && (NFF % 128 == 0) &&
+               !(std::getenv("STRATA_PROMPT_V6TG") && std::string(std::getenv("STRATA_PROMPT_V6TG")) == "0")) {
         // M1-M4 on Metal 4 (!k4): threadgroup-staged ragged-tile expert GEMMs (mm_gu6_tg / mm_down6_tg, MS=4 weight reuse; Metal 4 MPP only)
-        auto kq_ok = [](int t) { return t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K; };
-        bool ok = true;
-        for (int l = 0; l < G_NL && ok; ++l) {
+        const bool ok = v6tg_prompt_types(G_NL, [&](int l) {
             const std::string bl = "blk." + std::to_string(l) + ".";
-            ok = kq_ok(T(bl + "ffn_gate_exps.weight").type) && kq_ok(T(bl + "ffn_up_exps.weight").type) && kq_ok(T(bl + "ffn_down_exps.weight").type);
-        }
+            return ExpertTypes{T(bl + "ffn_gate_exps.weight").type, T(bl + "ffn_up_exps.weight").type, T(bl + "ffn_down_exps.weight").type};
+        });
         if (ok) {
             b.v6 = true; b.v6tg = true; b.ms = 4; b.tm = 16;
             b.gu3[0] = 16; b.gu3[1] = 32; b.gu3[2] = 128; b.gu3[3] = 4;
