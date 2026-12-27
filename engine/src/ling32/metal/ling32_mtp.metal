@@ -46,8 +46,9 @@ kernel void mtp_cat(device const float* E [[buffer(0)]], device const float* X [
 }
 
 static inline uint l32_ord_key_f32(float f) {
-    const uint u = as_type<uint>(f);
+    uint u = as_type<uint>(f);
     if ((u & 0x7fffffffu) > 0x7f800000u) return 0u; // all NaNs -> 0u (< -Inf 0x007fffffu)
+    if (u == 0x80000000u) u = 0u; // normalize -0.0f to +0.0f so zero ties pick the lowest index
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 static inline ulong l32_pack_argmax(float f, uint idx) {
