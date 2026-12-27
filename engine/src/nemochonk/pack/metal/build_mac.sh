@@ -10,9 +10,9 @@
 set -euo pipefail
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-15.0}"   # the app's minimum macOS (tools/packaging/binary_deps.py MAC_MIN_OS)
 
-# Fail fast if the installed Metal compiler lacks Metal 4.0 (nc_kernels.metal requires mpp::tensor_ops::matmul2d).
-if ! printf 'kernel void _probe() {}\n' | xcrun -sdk macosx metal -std=metal4.0 -x metal -fsyntax-only - >/dev/null 2>&1; then
-    echo "build_mac.sh: Metal 4.0 shader toolchain (-std=metal4.0) is required to compile nc_kernels.metal (Xcode 26+ / MetalToolchain)" >&2
+# Fail fast if the installed Metal compiler lacks Metal 4.0 headers/toolchain (nc_kernels.metal requires <metal_tensor> and mpp::tensor_ops::matmul2d).
+if ! printf '#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nkernel void _probe() {}\n' | xcrun -sdk macosx metal -std=metal4.0 -x metal -fsyntax-only - >/dev/null 2>&1; then
+    echo "build_mac.sh: Metal 4.0 shader toolchain and headers (-std=metal4.0, <metal_tensor>, MetalPerformancePrimitives) are required to compile nc_kernels.metal (Xcode 26+ / MetalToolchain)" >&2
     exit 1
 fi
 
