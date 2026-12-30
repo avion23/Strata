@@ -2691,8 +2691,16 @@ kernel void mm_down6_tg(device const uchar* W [[buffer(0)]], device const half* 
 #define MMDN6T(F, M, N, K, S) MMDN6T_(F, M, N, K, S)
 #define MM6T_KQ_GU(F) MMGU6T(F, 4, 32, 128, 4) MMGU6T(F, 4, 32, 128, 2) MMGU6T(F, 4, 64, 128, 4) MMGU6T(F, 4, 16, 128, 2)
 #define MM6T_KQ_DN(F) MMDN6T(F, 4, 32, 128, 4) MMDN6T(F, 4, 32, 128, 2) MMDN6T(F, 4, 64, 128, 4) MMDN6T(F, 4, 64, 128, 2) MMDN6T(F, 4, 16, 128, 2)
+// Production v6_tg tiles (GU 32x128 SG=4, DN 64x128 SG=4) for K-quant (Q2_K..Q6_K), mixed-pack companions (Q2_0, Q5_0, Q5_1, Q8_0), and Gyro trellis (TQ2_T, TQK6/7, TQP5..7)
+#define MM6T_GU(F) MMGU6T(F, 4, 32, 128, 4) MMGU6T(F, 4, 64, 128, 4)
+#define MM6T_DN(F) MMDN6T(F, 4, 64, 128, 4) MMDN6T(F, 4, 32, 128, 4)
 MM6T_KQ_GU(T_Q4_K) MM6T_KQ_GU(T_Q5_K) MM6T_KQ_GU(T_Q6_K)
+MM6T_GU(T_Q2_K) MM6T_GU(T_Q3_K) MM6T_GU(T_Q2_0) MM6T_GU(T_Q8_0)
+MM6T_GU(T_TQ2T) MM6T_GU(T_TQK6) MM6T_GU(T_TQP5) MM6T_GU(T_TQP6) MM6T_GU(T_TQP7)
+MM6T_DN(T_Q2_0) MM6T_DN(T_Q5_0) MM6T_DN(T_Q5_1) MM6T_DN(T_Q8_0)
+MM6T_DN(T_TQ2T) MM6T_DN(T_TQK7) MM6T_DN(T_TQP5) MM6T_DN(T_TQP6) MM6T_DN(T_TQP7)
 #ifdef STRATA_KQ_DOWN
 MM6T_KQ_DN(T_Q4_K) MM6T_KQ_DN(T_Q5_K) MM6T_KQ_DN(T_Q6_K)
+MM6T_DN(T_Q2_K) MM6T_DN(T_Q3_K)
 #endif
 #endif  // Metal 4 matrix-unit kernels

@@ -70,6 +70,21 @@ int main() {
     check(v6_dn_type(ref::Q5_1), true, "v6_dn_type(Q5_1)");
     check(v6_gu_type(ref::Q5_1), false, "v6_gu_type(Q5_1)");
     check(v6(std::vector<ExpertTypes>{}), false, "no layers");
+    auto v6tg = [](const std::vector<ExpertTypes>& ls) {
+        return v6tg_prompt_types((int) ls.size(), [&](int l) { return ls[l]; });
+    };
+    check(v6tg(q3kxxs), true, "v6tg: GSQ-RCO-Q3_K_XXS mixed Q2_0 + Q2_K/Q3_K/Q4_K");
+    check(v6tg(q3k), true, "v6tg: GSQ-RCO-Q3_K mixed Q2_0 + Q3_K/Q2_K");
+    std::vector<ExpertTypes> ud_q3k = layers(28, ref::Q3_K, ref::Q4_K);
+    for (auto e : layers(20, ref::Q3_K, ref::Q5_0)) ud_q3k.push_back(e);
+    check(v6tg(ud_q3k), true, "v6tg: UD-Q3_K_XL mixed Q3_K gate/up + Q4_K/Q5_0 down");
+    check(v6tg(ud), true, "v6tg: UD-Q4_K_XL (Q4_K/Q5_K gate/up, Q5_K/Q6_K down)");
+    check(v6tg(layers(48, ref::TQK6, ref::TQK7)), true, "v6tg: Gyro-S (48 x TQK6/TQK7)");
+    check(v6tg(layers(48, ref::Q2_0, ref::Q2_0)), false, "v6tg: keeps pure Q2_0 on v2 wider tiles");
+    check(v6tg(layers(48, ref::IQ4_XS, ref::Q5_0)), false, "v6tg: keeps IQ4_XS/Q5_0 on v2 M32x64 tiles");
+    check(v6tg(q4dn), false, "v6tg: rejects unsupported Q4_0 down");
+    check(v6tg(mixbad), false, "v6tg: rejects unsupported IQ1_S gate/up");
+    check(v6tg(std::vector<ExpertTypes>{}), false, "v6tg: no layers");
     std::printf("%s (%d failed)\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;
 }

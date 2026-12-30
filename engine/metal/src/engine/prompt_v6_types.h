@@ -41,4 +41,36 @@ inline bool v6_prompt_types(int n_layers, LayerFn layer) {
     return other_gu;
 }
 
+// v6_tg (M1-M4 !COOP_K4 Metal 4 threadgroup-staged ragged expert tiles, TK = 128, MS = 4):
+// Measured on Apple M4 Max (T = 2048 ABBA): v6_tg wins where weight decode dominates matrix-unit overhead — K-quants
+// (Q2_K..Q6_K, +26% on Q3_K/Q2_K) and Gyro trellis / pair-trellis (TQ2_T, TQK6/7, TQP5..7, +6.3% on Gyro-S) — including
+// mixed packs with Q2_0 / Q5_0 / Q5_1 / Q8_0 layers (GSQ-RCO-Q3_K, Q3_K_XXS, UD-Q2_K_XL, UD-Q3_K_XL).  Pure Q2_0 and
+// IQ2/IQ3/IQ4 packs stay on v2's wider 64-col / M32 tiles where v2 is as fast or faster.
+inline bool v6tg_heavy_gu_type(int t) {
+    return t == ref::Q2_K || t == ref::Q3_K || t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K ||
+           t == ref::TQ2_T || t == ref::TQK6 || t == ref::TQP5 || t == ref::TQP6 || t == ref::TQP7;
+}
+
+inline bool v6tg_gu_type(int t) {
+    return v6tg_heavy_gu_type(t) || t == ref::Q2_0 || t == ref::Q8_0;
+}
+
+inline bool v6tg_dn_type(int t) {
+    return t == ref::Q2_K || t == ref::Q3_K || t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K ||
+           t == ref::Q2_0 || t == ref::Q5_0 || t == ref::Q5_1 || t == ref::Q8_0 ||
+           t == ref::TQ2_T || t == ref::TQK7 || t == ref::TQP5 || t == ref::TQP6 || t == ref::TQP7;
+}
+
+template <typename LayerFn>
+inline bool v6tg_prompt_types(int n_layers, LayerFn layer) {
+    if (n_layers <= 0) return false;
+    bool has_heavy_gu = false;
+    for (int l = 0; l < n_layers; ++l) {
+        const ExpertTypes e = layer(l);
+        if (!v6tg_gu_type(e.gate) || !v6tg_gu_type(e.up) || !v6tg_dn_type(e.down)) return false;
+        has_heavy_gu = has_heavy_gu || v6tg_heavy_gu_type(e.gate) || v6tg_heavy_gu_type(e.up);
+    }
+    return has_heavy_gu;
+}
+
 }  // namespace strata::metal_engine
