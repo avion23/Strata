@@ -76,9 +76,27 @@ struct MetalCtx::Impl {
     std::unordered_map<std::string, id<MTLComputePipelineState>> pso_cache;
     std::unordered_set<void*> live_bufs;
     std::mutex pso_mu;
+
+    ~Impl() noexcept {
+        @autoreleasepool {
+            for (void* raw : live_bufs) {
+                id<MTLBuffer> b = (__bridge_transfer id<MTLBuffer>)raw;
+                (void)b;
+            }
+            live_bufs.clear();
+            pso_cache.clear();
+            cur_enc = nil;
+            cur_cb = nil;
+            last_cb = nil;
+            archive = nil;
+            lib = nil;
+            queue = nil;
+            dev = nil;
+        }
+    }
 };
 
-MetalCtx::MetalCtx() : impl_(new Impl()) {
+MetalCtx::MetalCtx() : impl_(std::make_unique<Impl>()) {
     @autoreleasepool {
         impl_->dev = MTLCreateSystemDefaultDevice();
         if (!impl_->dev) {
@@ -184,42 +202,62 @@ MetalCtx::MetalCtx() : impl_(new Impl()) {
 }
 
 MetalCtx::~MetalCtx() {
+    if (!impl_) return;
     @autoreleasepool {
-        if (impl_) {
-            wait_idle();
-            flush_binary_archive();
-            for (void* raw : impl_->live_bufs) {
-                id<MTLBuffer> b = (__bridge_transfer id<MTLBuffer>)raw;
-                (void)b;
-            }
-            impl_->live_bufs.clear();
-            impl_->pso_cache.clear();
-            impl_->archive = nil;
-            impl_->lib = nil;
-            impl_->queue = nil;
-            impl_->dev = nil;
-            delete impl_;
-            impl_ = nullptr;
+        // Abandon any uncommitted encoder/command buffer; committing half-encoded work during stack
+        // unwinding can execute dispatches against unretained MTLBuffers already freed by ScopedMetalBuf.
+        if (impl_->cur_enc) {
+            [impl_->cur_enc endEncoding];
+            impl_->cur_enc = nil;
         }
+        impl_->cur_cb = nil;
+        if (impl_->last_cb) {
+            [impl_->last_cb waitUntilCompleted];
+            if (impl_->last_cb.status == MTLCommandBufferStatusError) {
+                std::fprintf(stderr, "[glimmer-metal] ~MetalCtx last_cb error: %s\n",
+                             impl_->last_cb.error ? impl_->last_cb.error.localizedDescription.UTF8String : "unknown");
+            }
+            impl_->last_cb = nil;
+        }
+        try {
+            flush_binary_archive();
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[glimmer-metal] ~MetalCtx flush_binary_archive error: %s\n", e.what());
+        } catch (...) {
+            std::fprintf(stderr, "[glimmer-metal] ~MetalCtx flush_binary_archive unknown error\n");
+        }
+        impl_.reset();
+    }
+}
+
+MetalBuf MetalCtx::try_alloc_shared(size_t bytes, bool zero_init) noexcept {
+    if (bytes == 0 || !impl_ || !impl_->dev) return MetalBuf{};
+    try {
+        @autoreleasepool {
+            const size_t alloc_sz = (bytes + 15u) & ~size_t(15u);
+            id<MTLBuffer> buf = [impl_->dev newBufferWithLength:alloc_sz options:MTLResourceStorageModeShared];
+            if (!buf) return MetalBuf{};
+            void* cpu = buf.contents;
+            if (zero_init && cpu) std::memset(cpu, 0, alloc_sz);
+            impl_->live_bufs.insert((__bridge void*)buf);
+            void* retained = (__bridge_retained void*)buf;
+            total_alloc_bytes_ += alloc_sz;
+            return MetalBuf{retained, cpu, alloc_sz};
+        }
+    } catch (...) {
+        return MetalBuf{};
     }
 }
 
 MetalBuf MetalCtx::alloc_shared(size_t bytes, bool zero_init) {
     if (bytes == 0) return MetalBuf{};
-    @autoreleasepool {
+    MetalBuf mb = try_alloc_shared(bytes, zero_init);
+    if (!mb.valid()) {
         const size_t alloc_sz = (bytes + 15u) & ~size_t(15u);
-        id<MTLBuffer> buf = [impl_->dev newBufferWithLength:alloc_sz options:MTLResourceStorageModeShared];
-        if (!buf) {
-            throw std::runtime_error("MetalCtx: failed to allocate shared MTLBuffer of " +
-                                     std::to_string(alloc_sz) + " bytes");
-        }
-        void* cpu = buf.contents;
-        if (zero_init && cpu) std::memset(cpu, 0, alloc_sz);
-        void* retained = (__bridge_retained void*)buf;
-        impl_->live_bufs.insert(retained);
-        total_alloc_bytes_ += alloc_sz;
-        return MetalBuf{retained, cpu, alloc_sz};
+        throw std::runtime_error("MetalCtx: failed to allocate shared MTLBuffer of " +
+                                 std::to_string(alloc_sz) + " bytes");
     }
+    return mb;
 }
 
 MetalBuf MetalCtx::upload_shared(const void* src, size_t bytes) {
@@ -229,8 +267,8 @@ MetalBuf MetalCtx::upload_shared(const void* src, size_t bytes) {
     return mb;
 }
 
-void MetalCtx::free_buf(MetalBuf& buf) {
-    if (!buf.mtl_buf) return;
+void MetalCtx::free_buf(MetalBuf& buf) noexcept {
+    if (!buf.mtl_buf || !impl_) return;
     @autoreleasepool {
         auto it = impl_->live_bufs.find(buf.mtl_buf);
         if (it != impl_->live_bufs.end()) {
