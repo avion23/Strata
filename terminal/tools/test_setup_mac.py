@@ -75,7 +75,9 @@ class Recommendation(unittest.TestCase):
         rec96, notes96 = M.recommend_model(96)
         self.assertEqual(rec96, "IQ3_S")
         self.assertFalse(notes96)                       # UD-Q4_K_XL does not fit 96 GB resident: no note
-        self.assertEqual(M.recommend_model(64)[0], "Q2_0")      # no recommended size fits: the largest that does
+        rec64, notes64 = M.recommend_model(64)
+        self.assertEqual(rec64, "Q2_0")      # no recommended size fits: the largest that does
+        self.assertTrue(notes64 and "Gyro-S" in notes64[0] and "no pack fits whole" not in notes64[0])
         self.assertEqual(M.recommend_model(80)[0], "IQ3_XXS")
         rec, notes = M.recommend_model(32)
         self.assertEqual(rec, "Q2_0")

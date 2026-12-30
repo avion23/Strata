@@ -269,6 +269,12 @@ def recommend_model(ram_gb: float) -> tuple[str, list[str]]:
     for m in ("IQ3_XXS", "Q2_0"):
         if not streams(m, ram_gb):
             return m, []
+    if not streams("Gyro-S", ram_gb):
+        return "Q2_0", [f"{ram_gb:.0f} GB of memory: no Qwen pack fits whole, so the default Q2_0 streams its experts "
+                        f"from the SSD (automatic; measured on a 32 GB M4: Q2_0 {STREAM_MEASURED['Q2_0']}, IQ3_XXS "
+                        f"{STREAM_MEASURED['IQ3_XXS']}), without the MTP draft layer (slower when streaming). "
+                        f"For a pack that stays 100% resident ({model_need_gb('Gyro-S'):.1f} GB <= "
+                        f"{gpu_budget_gb(ram_gb):.1f} GB budget), choose --family gyro --model Gyro-S"]
     return "Q2_0", [f"{ram_gb:.0f} GB of memory: no pack fits whole, so the engine streams the experts from the SSD "
                     f"(automatic; measured on a 32 GB M4: Q2_0 {STREAM_MEASURED['Q2_0']}, IQ3_XXS "
                     f"{STREAM_MEASURED['IQ3_XXS']}; smaller Macs are untested). Recommended: Q2_0, without the MTP "
