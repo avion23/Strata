@@ -293,7 +293,7 @@ struct InkMetalRunner {
         is_apple10 = cx->has_family_apple(10);
         max_slots = std::max(1, std::min(64, slots));
         df2_slot_off.assign((size_t)max_slots, 0);
-        df2_hw_ok = M5MaxCfg::hardware_matches(cx->device_name(), cx->has_family_apple(10), cx->supports_metal4(), cx->gpu_core_count(), cx->physical_memory_bytes());
+        df2_hw_ok = M5MaxCfg::hardware_matches(cx->device_name(), cx->has_family_apple(10), cx->supports_metal4(), cx->gpu_core_count(), cx->physical_memory_bytes(), cx->has_family_apple(9));
         max_ctx = std::max(256, ctx_len);
         max_batch = std::max(64, batch_cap);
         // FP8 KV: the M5 Max fast path picks it by itself; an explicit --kv fp8 asks for it on any GPU
@@ -779,11 +779,13 @@ struct InkMetalRunner {
             p_mpp_mm_64_64      = cx->pipeline(lib_mpp, "ink_mpp_mm_f16_64_64_4");
             p_mpp_mm_64_128     = cx->pipeline(lib_mpp, "ink_mpp_mm_f16_64_128_4");
             p_mpp_mm_128_64     = cx->pipeline(lib_mpp, "ink_mpp_mm_f16_128_64_4");
-            p_mpp_mm_i8_8_64    = cx->pipeline(lib_mpp, "ink_mpp_mm_i8_8_64_4");
-            p_mpp_mm_i8_16_64   = cx->pipeline(lib_mpp, "ink_mpp_mm_i8_16_64_4");
-            p_mpp_mm_i8_32_64   = cx->pipeline(lib_mpp, "ink_mpp_mm_i8_32_64_4");
-            p_mpp_mm_i8_64_64   = cx->pipeline(lib_mpp, "ink_mpp_mm_i8_64_64_4");
-            p_mpp_mm_i8_64_128  = cx->pipeline(lib_mpp, "ink_mpp_mm_i8_64_128_4");
+            if (is_apple10) {
+                p_mpp_mm_i8_8_64    = cx->pipeline(lib_mpp, "ink_mpp_mm_i8_8_64_4");
+                p_mpp_mm_i8_16_64   = cx->pipeline(lib_mpp, "ink_mpp_mm_i8_16_64_4");
+                p_mpp_mm_i8_32_64   = cx->pipeline(lib_mpp, "ink_mpp_mm_i8_32_64_4");
+                p_mpp_mm_i8_64_64   = cx->pipeline(lib_mpp, "ink_mpp_mm_i8_64_64_4");
+                p_mpp_mm_i8_64_128  = cx->pipeline(lib_mpp, "ink_mpp_mm_i8_64_128_4");
+            }
             p_mpp_mv1_i8        = cx->pipeline(lib_mpp, "ink_mpp_mv1_i8");
             p_mpp_mv_i8         = cx->pipeline(lib_mpp, "ink_mpp_mv_i8");
             p_mpp_split_qrsg    = cx->pipeline(lib_mpp, "ink_mpp_split_qrsg");
@@ -1014,7 +1016,7 @@ struct InkMetalRunner {
                 // On the older SQ-20 pack it accepted no draft at all (measured), on other Macs it is not measured. One line, no drafter, whatever --draft says.
                 const char* why = nullptr;
                 if (!mod->page16k) why = "is validated only on the 16 KiB-aligned SQ-20 pack (this file uses the older layout)";
-                else if (!df2_hw_ok) why = "is validated only on an Apple M5 Max with 64 GiB or more";
+                else if (!df2_hw_ok) why = "requires an Apple M3/M4/M5 Max or Ultra (Metal 4, >=32 GPU cores, >=64 GiB UMA)";
                 else if (m5.active && m5.exact) why = "is not loaded in the exact mode (it can change greedy tokens on long documents)";
                 if (why) {
                     fprintf(stderr, "[ink_metal] DFlash 2 %s; decoding without a drafter.\n", why);

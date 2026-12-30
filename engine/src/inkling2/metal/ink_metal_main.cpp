@@ -65,7 +65,8 @@ bool InkMetalRunner::compile_shaders(const std::string& kernel_dir, std::string&
         std::string msrc = find_emb("ink_metal_mpp.metal");
         if (!msrc.empty()) {
             std::string mwhy;
-            lib_mpp = cx->compile_try({}, iq_src + msrc, false, &mwhy);
+            const std::string i8_def = cx->has_family_apple(10) ? "#define INK_MPP_HAS_I8_MM 1\n" : "";
+            lib_mpp = cx->compile_try({}, i8_def + iq_src + msrc, false, &mwhy);
             if (lib_mpp < 0) fprintf(stderr, "[ink_metal] Metal 4 MPP optional compile skipped: %s\n", mwhy.c_str());
         }
     }
@@ -99,7 +100,8 @@ bool InkMetalRunner::compile_shaders(const std::string& kernel_dir, std::string&
         std::string iq = kernel_dir.empty() ? "ink_metal_iq_grids.metal" : (kernel_dir + "/ink_metal_iq_grids.metal");
         std::string mp = kernel_dir.empty() ? "ink_metal_mpp.metal" : (kernel_dir + "/ink_metal_mpp.metal");
         std::string mwhy;
-        lib_mpp = cx->compile_try({iq, mp}, "", false, &mwhy);
+        const std::string i8_def = cx->has_family_apple(10) ? "#define INK_MPP_HAS_I8_MM 1\n" : "";
+        lib_mpp = cx->compile_try({iq, mp}, i8_def, false, &mwhy);
         if (lib_mpp < 0) fprintf(stderr, "[ink_metal] Metal 4 MPP optional compile skipped: %s\n", mwhy.c_str());
     }
     return true;
@@ -519,11 +521,10 @@ int main(int argc, char** argv) {
     const char* kv8 = std::getenv("INK_METAL_KV_FP8");   // test hook: FP8 KV pages without the serve stack
     InkMetalRunner runner;
 #ifdef INK_EMBED_KERNELS
-    if (kv8 && kv8[0] == '1') {                          // the fp8 library recompiles ops.metal from this text (backend.mm fills it on the serve path)
-        for (const auto& f : hy4_emb_files) {
-            if (std::string(f.name) == "ink_metal_ops.metal")
-                runner.ops_src_text.assign(reinterpret_cast<const char*>(f.data), f.size);
-        }
+    // Always populate ops_src_text so STRATA_INK_M5MAX=1 (FAST) can compile the FP8 KV library even without INK_METAL_KV_FP8=1.
+    for (const auto& f : hy4_emb_files) {
+        if (std::string(f.name) == "ink_metal_ops.metal")
+            runner.ops_src_text.assign(reinterpret_cast<const char*>(f.data), f.size);
     }
 #endif
     if (!runner.init(cx, mod, max_slots, max_ctx, max_batch, want_dspark, vision_path, kernel_dir,

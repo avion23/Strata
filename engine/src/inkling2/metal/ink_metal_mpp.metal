@@ -1233,8 +1233,9 @@ kernel void ink_mpp_quant_x_i8(
     }
 }
 
-// Native Metal 4 INT8 matmul2d: Y[M, out_stride] = (X_i8[M, K] @ W_i8[N, K]^T) * Xs[m] * Ws[n]
-// SLM-cached row/col scales + coalesced threadgroup float4 epilogue (eliminates 16K DRAM scale loads/tile!)
+#ifdef INK_MPP_HAS_I8_MM
+// Native Metal 4 Apple10 (M5 NAX) INT8 matmul2d: Y[M, out_stride] = (X_i8[M, K] @ W_i8[N, K]^T) * Xs[m] * Ws[n]
+// Guarded behind INK_MPP_HAS_I8_MM so Apple9 (M3/M4) Metal 4 GPUs compile all FP16 matmul2d kernels in ink_metal_mpp.metal cleanly.
 template <int TM, int TN, int SG>
 kernel void ink_mpp_mm_i8(
     device int8_t* W         [[buffer(0)]],
@@ -1282,6 +1283,7 @@ INK_MPP_MM_I8(16, 64, 4)
 INK_MPP_MM_I8(32, 64, 4)
 INK_MPP_MM_I8(64, 64, 4)
 INK_MPP_MM_I8(64, 128, 4)
+#endif  // INK_MPP_HAS_I8_MM
 
 // Ultra-fast INT8 GEMV for M==1 (32 rows/TG = 4 rows/SG, vectorized char4x4 loads -> 2x trunk BW vs BF16!)
 // grid (ceil(N / 32), 1, 1), 256 threads
