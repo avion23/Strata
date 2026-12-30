@@ -522,28 +522,37 @@ kernel void router_topk(device const float* logits [[buffer(0)]], device const f
     }
 }
 
+static inline uint hy4_ord_key_f32(float f) {
+    uint u = as_type<uint>(f);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return 0u; // all NaNs -> 0u (< -Inf 0x007fffffu)
+    if (u == 0x80000000u) u = 0u; // normalize -0.0f to +0.0f so zero ties pick the lowest index
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+static inline ulong hy4_pack_argmax(float f, uint idx) {
+    return (ulong(hy4_ord_key_f32(f)) << 32) | ulong(~idx);
+}
+static inline int hy4_unpack_argmax_idx(ulong packed) {
+    return packed == 0ul ? 0 : int(~uint(packed));
+}
+
 // argmax over logits [V] (one row) -> token id; 1 threadgroup of 1024
 kernel void argmax_row(device const float* logits [[buffer(0)]], constant int& V [[buffer(1)]], device int* out [[buffer(2)]], uint tid [[thread_index_in_threadgroup]],
                        uint nthr [[threads_per_threadgroup]]) {
-    threadgroup float sv[32];
-    threadgroup int si[32];
-    float bv = -3.0e38f;
-    int bi = 0;
+    threadgroup ulong sp[32];
+    ulong bp = 0ul;
     for (uint i = tid; i < (uint) V; i += nthr)
-        if (logits[i] > bv) { bv = logits[i]; bi = i; }
+        bp = max(bp, hy4_pack_argmax(logits[i], i));
     for (uint o = 16; o > 0; o >>= 1) {
-        float ov = simd_shuffle_xor(bv, o);
-        int oi = simd_shuffle_xor(bi, o);
-        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        const ulong op = (ulong(simd_shuffle_xor(uint(bp >> 32), o)) << 32) | ulong(simd_shuffle_xor(uint(bp), o));
+        bp = max(bp, op);
     }
-    if ((tid & 31) == 0) { sv[tid >> 5] = bv; si[tid >> 5] = bi; }
+    if ((tid & 31) == 0) sp[tid >> 5] = bp;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {
-        float b2 = sv[0];
-        int i2 = si[0];
+        ulong b2 = sp[0];
         for (uint q = 1; q < nthr / 32; ++q)
-            if (sv[q] > b2 || (sv[q] == b2 && si[q] < i2)) { b2 = sv[q]; i2 = si[q]; }
-        *out = i2;
+            b2 = max(b2, sp[q]);
+        *out = hy4_unpack_argmax_idx(b2);
     }
 }
 

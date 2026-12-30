@@ -77,27 +77,21 @@ kernel void dfly_cand_score(device const uchar* W [[buffer(0)]], device const in
 
 kernel void dfly_cand_argmax(device const float* score [[buffer(0)]], device const int* cand [[buffer(1)]], constant int& N [[buffer(2)]], device int* out [[buffer(3)]],
                              uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float sv[32];
-    threadgroup int si[32];
-    float bv = -3.0e38f;
-    int bi = 0x7fffffff;
-    for (int i = tid; i < N; i += 1024) {
-        const int id = cand[i];
-        if (score[i] > bv || (score[i] == bv && id < bi)) { bv = score[i]; bi = id; }
-    }
+    threadgroup ulong sp[32];
+    ulong bp = 0ul;
+    for (int i = tid; i < N; i += 1024)
+        bp = max(bp, hy4_pack_argmax(score[i], uint(cand[i])));
     for (uint o = 16; o > 0; o >>= 1) {
-        const float ov = simd_shuffle_xor(bv, o);
-        const int oi = simd_shuffle_xor(bi, o);
-        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        const ulong op = (ulong(simd_shuffle_xor(uint(bp >> 32), o)) << 32) | ulong(simd_shuffle_xor(uint(bp), o));
+        bp = max(bp, op);
     }
-    if ((tid & 31) == 0) { sv[tid >> 5] = bv; si[tid >> 5] = bi; }
+    if ((tid & 31) == 0) sp[tid >> 5] = bp;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {
-        float b2 = sv[0];
-        int i2 = si[0];
+        ulong b2 = sp[0];
         for (uint q = 1; q < 32; ++q)
-            if (sv[q] > b2 || (sv[q] == b2 && si[q] < i2)) { b2 = sv[q]; i2 = si[q]; }
-        *out = i2;
+            b2 = max(b2, sp[q]);
+        *out = hy4_unpack_argmax_idx(b2);
     }
 }
 
