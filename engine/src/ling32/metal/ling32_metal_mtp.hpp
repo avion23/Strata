@@ -152,6 +152,10 @@ static void mtp_pass(Engine& E, Engine::Tape& t, int N, Ref X, int trunk, Ref to
 }
 
 static bool mtp_init(Engine& E, const std::string& path, int K, std::string& err) {
+    if (E.c.V > 128 * 2048) {
+        err = "ling32-metal: vocab size " + std::to_string(E.c.V) + " exceeds topc_stage1 limit (262144)";
+        return false;
+    }
     auto R = std::make_shared<MtpRt>();
     if (!load_mtp(E.cx, E.c, path, R->M, err)) return false;
     E.mtp = R;
