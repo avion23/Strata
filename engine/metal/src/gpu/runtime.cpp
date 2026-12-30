@@ -169,13 +169,15 @@ const Alloc* find(const void* p, size_t* off) {
     auto ic = r.by_cpu.upper_bound((uintptr_t) p);
     if (ic != r.by_cpu.begin()) {
         --ic;
-        const Alloc& al = r.by_gpu[ic->second];
-        if ((uintptr_t) p < ic->first + al.bytes) { *off = (uintptr_t) p - ic->first; return &al; }
+        auto ig = r.by_gpu.find(ic->second);
+        if (ig != r.by_gpu.end() && (uintptr_t) p < ic->first + ig->second.bytes) {
+            *off = (uintptr_t) p - ic->first;
+            return &ig->second;
+        }
     }
     return nullptr;
 }
 
-#if defined(STRATA_DS4_RUNTIME)
 // The engine's host threads (the prompt path, the loader, the expert cache) have no autorelease pool, and metal-cpp's
 // commandBuffer() / computeCommandEncoder() / blitCommandEncoder() hand back autoreleased objects: with no pool that last reference was
 // never given back, so every command buffer and encoder stayed alive with the buffers it had named (~800 command buffers a
@@ -183,14 +185,13 @@ const Alloc* find(const void* p, size_t* off) {
 struct ScopedPool {
     NS::AutoreleasePool* p;
     ScopedPool() : p(NS::AutoreleasePool::alloc()->init()) {}
+    ScopedPool(const ScopedPool&) = delete;
+    ScopedPool& operator=(const ScopedPool&) = delete;
     ~ScopedPool() { p->release(); }
 };
-#endif
 MTL::CommandBuffer* open_cb(StreamImpl* s) {
     if (!s->cb) {
-#if defined(STRATA_DS4_RUNTIME)
         ScopedPool pool;
-#endif
         s->cb = s->q->commandBufferWithUnretainedReferences();
         s->cb->retain();
         ++rt().stats.command_buffers;
@@ -204,23 +205,38 @@ static std::recursive_mutex g_stream_mu;   // encode_copy/flush nest
 
 #endif
 void end_encoder(StreamImpl* s) {
+    if (!s->enc) return;
+    MTL::ComputeCommandEncoder* e = s->enc;
+    s->enc = nullptr;
 #if defined(STRATA_DS4_RUNTIME)
-    if (s->enc) { if (std::getenv("STRATA_GPU_TRACE")) std::fprintf(stderr, "[gpu] close compute enc %p\n", (void*) s->enc);
-        s->enc->endEncoding(); s->enc->release(); s->enc = nullptr; }
-#else
-    if (s->enc) { s->enc->endEncoding(); s->enc = nullptr; }
+    if (std::getenv("STRATA_GPU_TRACE")) std::fprintf(stderr, "[gpu] close compute enc %p\n", (void*) e);
 #endif
+    e->endEncoding();
+    e->release();
 }
+struct ScopedBlit {
+    ScopedPool pool;
+    MTL::BlitCommandEncoder* enc = nullptr;
+    explicit ScopedBlit(StreamImpl* s) {
+        end_encoder(s);
+        enc = open_cb(s)->blitCommandEncoder();
+    }
+    ScopedBlit(const ScopedBlit&) = delete;
+    ScopedBlit& operator=(const ScopedBlit&) = delete;
+    ~ScopedBlit() { if (enc) enc->endEncoding(); }
+    MTL::BlitCommandEncoder* operator->() const noexcept { return enc; }
+};
 MTL::ComputeCommandEncoder* encoder(StreamImpl* s) {
 #if defined(STRATA_DS4_RUNTIME)
-        std::lock_guard<std::recursive_mutex> lk(g_stream_mu);
+    std::lock_guard<std::recursive_mutex> lk(g_stream_mu);
+#endif
     if (!s->enc) {
         MTL::CommandBuffer* cb = open_cb(s);
         { ScopedPool pool; s->enc = cb->computeCommandEncoder(); s->enc->retain(); }   // (released in end_encoder)
-        if (std::getenv("STRATA_GPU_TRACE")) std::fprintf(stderr, "[gpu] open compute enc %p (cb %p)\n", (void*) s->enc, (void*) s->cb); }   // serial dispatch: each dispatch sees the last
-#else
-    if (!s->enc) s->enc = open_cb(s)->computeCommandEncoder();   // serial dispatch: each dispatch sees the last
+#if defined(STRATA_DS4_RUNTIME)
+        if (std::getenv("STRATA_GPU_TRACE")) std::fprintf(stderr, "[gpu] open compute enc %p (cb %p)\n", (void*) s->enc, (void*) s->cb);
 #endif
+    }   // serial dispatch: each dispatch sees the last
     return s->enc;
 }
 void flush(StreamImpl* s) {
@@ -278,16 +294,11 @@ Error encode_copy(StreamImpl* s, void* dst, const void* src, size_t n) {
     check_purged(ad, "copy");
     check_purged(as, "copy");
     if (ad && as) {   // buffer to buffer: a blit, in stream order
-        end_encoder(s);
-#if defined(STRATA_DS4_RUNTIME)
-        ScopedPool pool;
-#endif
-        MTL::BlitCommandEncoder* b = open_cb(s)->blitCommandEncoder();
+        ScopedBlit b(s);
 #if defined(STRATA_DS4_RUNTIME)
         if (std::getenv("STRATA_GPU_TRACE")) std::fprintf(stderr, "[gpu] blit copy %zu\n", n);
 #endif
         b->copyFromBuffer(as->buf, os, ad->buf, od, n);
-        b->endEncoding();
         ++rt().stats.blits;
         return kSuccess;
     }
@@ -309,13 +320,8 @@ Error encode_fill(StreamImpl* s, void* p, int value, size_t n) {
     const Alloc* a = find(p, &off);
     if (!a) return fail(kErrorInvalidValue);
     check_purged(a, "fill");
-    end_encoder(s);
-#if defined(STRATA_DS4_RUNTIME)
-    ScopedPool pool;
-#endif
-    MTL::BlitCommandEncoder* b = open_cb(s)->blitCommandEncoder();
+    ScopedBlit b(s);
     b->fillBuffer(a->buf, NS::Range::Make(off, n), (uint8_t) value);
-    b->endEncoding();
     ++rt().stats.blits;
     return kSuccess;
 }
@@ -421,10 +427,11 @@ void* buffer_for_cpu_impl(const void* cpu, size_t bytes, size_t* off) {
     auto ic = r.by_cpu.upper_bound((uintptr_t) cpu);
     if (ic == r.by_cpu.begin()) return nullptr;
     --ic;
-    const Alloc& a = r.by_gpu[ic->second];
-    if ((uintptr_t) cpu < ic->first || (uintptr_t) cpu + bytes > ic->first + a.bytes) return nullptr;
+    auto ig = r.by_gpu.find(ic->second);
+    if (ig == r.by_gpu.end() || (uintptr_t) cpu < ic->first || (uintptr_t) cpu + bytes > ic->first + ig->second.bytes)
+        return nullptr;
     *off = (uintptr_t) cpu - ic->first;
-    return (void*) a.buf;
+    return (void*) ig->second.buf;
 }
 
 MTL::ResidencySet* residency_set_impl() { return rt().rs; }
