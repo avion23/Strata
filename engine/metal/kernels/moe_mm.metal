@@ -428,6 +428,48 @@ template <> struct StageW<T_Q2_0> {
         }
     }
 };
+template <int KB, int BB>
+struct StageWTq {
+    template <int TN, int TK>
+    static inline void run(device const uchar* w0, uint row_bytes, int k0, threadgroup half* dst,
+                           threadgroup const uint* tab, ushort tid, ushort nth) {
+        constexpr int UPC = TK / 16;
+        for (int it = tid; it < TN * UPC; it += nth) {
+            const int r = it / UPC, uu = it - r * UPC, u = (k0 >> 4) + uu;
+            device const uchar* b = w0 + ulong(r) * row_bytes + (u >> 3) * BB;
+            const float d = rdh(b);
+            uint s[4];
+            tq_states4<KB>(b, u & 7, s);
+            threadgroup half2* d2 = (threadgroup half2*)(dst + r * TK + uu * 16);
+            for (int i = 0; i < 4; ++i) {
+                const uint x = s[i] * 0x9e3779b1u;
+                d2[2 * i]     = half2(float2(as_type<half2>(g_tq(tab, x >> 21))) * d);
+                d2[2 * i + 1] = half2(float2(as_type<half2>(g_tq(tab, (x >> 10) & 2047u))) * d);
+            }
+        }
+    }
+};
+template <> struct StageW<T_TQK6> {
+    template <int TN, int TK>
+    static inline void run(device const uchar* w0, uint row_bytes, int k0, threadgroup half* dst,
+                           threadgroup const uint* tab, ushort tid, ushort nth) {
+        StageWTq<6, 26>::template run<TN, TK>(w0, row_bytes, k0, dst, tab, tid, nth);
+    }
+};
+template <> struct StageW<T_TQK7> {
+    template <int TN, int TK>
+    static inline void run(device const uchar* w0, uint row_bytes, int k0, threadgroup half* dst,
+                           threadgroup const uint* tab, ushort tid, ushort nth) {
+        StageWTq<7, 30>::template run<TN, TK>(w0, row_bytes, k0, dst, tab, tid, nth);
+    }
+};
+template <> struct StageW<T_TQ2T> {
+    template <int TN, int TK>
+    static inline void run(device const uchar* w0, uint row_bytes, int k0, threadgroup half* dst,
+                           threadgroup const uint* tab, ushort tid, ushort nth) {
+        StageWTq<8, 34>::template run<TN, TK>(w0, row_bytes, k0, dst, tab, tid, nth);
+    }
+};
 template <int F, int TN, int TK>
 static inline void stage_w(device const uchar* w0, uint row_bytes, int k0, threadgroup half* dst,
                            threadgroup const uint* tab, ushort tid, ushort nth) {

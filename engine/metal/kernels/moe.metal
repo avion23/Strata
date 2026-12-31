@@ -376,6 +376,81 @@ static inline void moe_iq4xs_dot_ne(device const uchar* row, int u, device const
         ac_t[t] += scale * (s0[t] + s1[t]) + scale * (s2[t] + s3[t]);
 }
 
+// Streaming zero-spill trellis pair/single dots (TQK6/TQK7/TQ2_T): matches unit_combine<16> FMA order bit-for-bit.
+template <int KB, int BB, int NE>
+static inline void moe_tq_pair_dot_ne(device const uchar* g, device const uchar* urow, int u,
+                                      device const float* x, device const int* etok, int n_embd,
+                                      threadgroup const uint* tab,
+                                      thread float* ag_t, thread float* au_t) {
+    const int blk = (u >> 3) * BB, ui = u & 7;
+    device const uchar* gb = g + blk;
+    device const uchar* ub = urow + blk;
+    const float gd = rdh(gb), ud = rdh(ub);
+    uint gs[4], us[4];
+    tq_states4<KB>(gb, ui, gs);
+    tq_states4<KB>(ub, ui, us);
+    float g0[NE], g1[NE], g2[NE], g3[NE];
+    float u0[NE], u1[NE], u2[NE], u3[NE];
+    for (int t = 0; t < NE; ++t) {
+        g0[t] = g1[t] = g2[t] = g3[t] = 0.0f;
+        u0[t] = u1[t] = u2[t] = u3[t] = 0.0f;
+    }
+    for (int i = 0; i < 4; ++i) {
+        const uint gx = gs[i] * 0x9e3779b1u;
+        const uint ux = us[i] * 0x9e3779b1u;
+        const float2 ga = float2(as_type<half2>(g_tq(tab, gx >> 21)));
+        const float2 gc = float2(as_type<half2>(g_tq(tab, (gx >> 10) & 2047u)));
+        const float2 ua = float2(as_type<half2>(g_tq(tab, ux >> 21)));
+        const float2 uc = float2(as_type<half2>(g_tq(tab, (ux >> 10) & 2047u)));
+        for (int t = 0; t < NE; ++t) {
+            const float4 xv = *((device const float4*)(x + etok[t] * n_embd + 16 * u + 4 * i));
+            if (i < 2) {
+                g0[t] = fma(ga.x, xv.x, g0[t]); g1[t] = fma(ga.y, xv.y, g1[t]);
+                g0[t] = fma(gc.x, xv.z, g0[t]); g1[t] = fma(gc.y, xv.w, g1[t]);
+                u0[t] = fma(ua.x, xv.x, u0[t]); u1[t] = fma(ua.y, xv.y, u1[t]);
+                u0[t] = fma(uc.x, xv.z, u0[t]); u1[t] = fma(uc.y, xv.w, u1[t]);
+            } else {
+                g2[t] = fma(ga.x, xv.x, g2[t]); g3[t] = fma(ga.y, xv.y, g3[t]);
+                g2[t] = fma(gc.x, xv.z, g2[t]); g3[t] = fma(gc.y, xv.w, g3[t]);
+                u2[t] = fma(ua.x, xv.x, u2[t]); u3[t] = fma(ua.y, xv.y, u3[t]);
+                u2[t] = fma(uc.x, xv.z, u2[t]); u3[t] = fma(uc.y, xv.w, u3[t]);
+            }
+        }
+    }
+    for (int t = 0; t < NE; ++t) {
+        ag_t[t] += gd * (g0[t] + g1[t]) + gd * (g2[t] + g3[t]);
+        au_t[t] += ud * (u0[t] + u1[t]) + ud * (u2[t] + u3[t]);
+    }
+}
+
+template <int KB, int BB, int NE>
+static inline void moe_tq_dot_ne(device const uchar* row, int u, device const float* h, int c, int n_ff,
+                                 threadgroup const uint* tab, thread float* ac_t) {
+    device const uchar* b = row + (u >> 3) * BB;
+    const float d = rdh(b);
+    uint s[4];
+    tq_states4<KB>(b, u & 7, s);
+    float s0[NE], s1[NE], s2[NE], s3[NE];
+    for (int t = 0; t < NE; ++t) s0[t] = s1[t] = s2[t] = s3[t] = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        const uint x = s[i] * 0x9e3779b1u;
+        const float2 a = float2(as_type<half2>(g_tq(tab, x >> 21)));
+        const float2 cc = float2(as_type<half2>(g_tq(tab, (x >> 10) & 2047u)));
+        for (int t = 0; t < NE; ++t) {
+            const float4 xv = *((device const float4*)(h + (c + t) * n_ff + 16 * u + 4 * i));
+            if (i < 2) {
+                s0[t] = fma(a.x, xv.x, s0[t]); s1[t] = fma(a.y, xv.y, s1[t]);
+                s0[t] = fma(cc.x, xv.z, s0[t]); s1[t] = fma(cc.y, xv.w, s1[t]);
+            } else {
+                s2[t] = fma(a.x, xv.x, s2[t]); s3[t] = fma(a.y, xv.y, s3[t]);
+                s2[t] = fma(cc.x, xv.z, s2[t]); s3[t] = fma(cc.y, xv.w, s3[t]);
+            }
+        }
+    }
+    for (int t = 0; t < NE; ++t)
+        ac_t[t] += d * (s0[t] + s1[t]) + d * (s2[t] + s3[t]);
+}
+
 template <int F, int LPR, int NR, int NE>
 static inline void gu_body(device const uchar* g0, device const uchar* u0, device const float* x,
                            device const float* xs16, device float* h, device const int* etok, int c, int row0, int li,
@@ -385,7 +460,14 @@ static inline void gu_body(device const uchar* g0, device const uchar* u0, devic
     for (int r = 0; r < NR; ++r)
         for (int t = 0; t < NE; ++t) ag[r][t] = au[r][t] = 0.0f;
     const int U = int(a.n_embd) / UNIT;
-    if (F == T_IQ4_XS && NE == 1 && NR == 1) {
+    if (F == T_TQK6 || F == T_TQK7 || F == T_TQ2T) {
+        constexpr int KB = (F == T_TQK6) ? 6 : ((F == T_TQK7) ? 7 : 8);
+        constexpr int BB = (F == T_TQK6) ? 26 : ((F == T_TQK7) ? 30 : 34);
+        for (int u = li; u < U; u += LPR) {
+            for (int r = 0; r < NR; ++r)
+                moe_tq_pair_dot_ne<KB, BB, NE>(g0 + r * a.gu_row, u0 + r * a.gu_row, u, x, etok, int(a.n_embd), tab, ag[r], au[r]);
+        }
+    } else if (F == T_IQ4_XS && NE == 1 && NR == 1) {
         for (int u = li; u < U; u += LPR) {
             const int tok = etok[0];
             float gv, uv;
@@ -502,7 +584,14 @@ static inline void dn_body(device const uchar* d0, device const float* h, device
     for (int r = 0; r < NR; ++r)
         for (int t = 0; t < NE; ++t) ac[r][t] = 0.0f;
     const int U = int(a.n_ff) / UNIT;
-    if (F == T_IQ4_XS && NE == 1 && NR == 1) {
+    if (F == T_TQK6 || F == T_TQK7 || F == T_TQ2T) {
+        constexpr int KB = (F == T_TQK6) ? 6 : ((F == T_TQK7) ? 7 : 8);
+        constexpr int BB = (F == T_TQK6) ? 26 : ((F == T_TQK7) ? 30 : 34);
+        for (int u = li; u < U; u += LPR) {
+            for (int r = 0; r < NR; ++r)
+                moe_tq_dot_ne<KB, BB, NE>(d0 + r * a.d_row, u, h, c, int(a.n_ff), tab, ac[r]);
+        }
+    } else if (F == T_IQ4_XS && NE == 1 && NR == 1) {
         device const float* xrow = h + c * int(a.n_ff);
         for (int u = li; u < U; u += LPR) ac[0][0] += moe_iq4xs_dot(d0, u, xrow, tab);
     } else if (F == T_IQ4_XS) {

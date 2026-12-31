@@ -384,7 +384,9 @@ static inline uint g_tq(threadgroup const uint* tab, uint i) { return ctab ? tq_
 template <> inline void load_tab<T_Q2_0>(threadgroup uint*, ushort, ushort) {}
 template <int F> static inline void load_tab_tq(threadgroup uint* tab, ushort tid, ushort nth) {
     if (ctab) return;
-    for (int i = tid; i < 2048; i += nth) tab[i] = tq_lut_u[i];
+    threadgroup packed_uint4* t4 = (threadgroup packed_uint4*)tab;
+    constant packed_uint4* s4 = (constant packed_uint4*)tq_lut_u;
+    for (int i = tid; i < 512; i += nth) t4[i] = s4[i];
 }
 template <> inline void load_tab<T_TQ2T>(threadgroup uint* tab, ushort tid, ushort nth) { load_tab_tq<T_TQ2T>(tab, tid, nth); }
 template <> inline void load_tab<T_TQK6>(threadgroup uint* tab, ushort tid, ushort nth) { load_tab_tq<T_TQK6>(tab, tid, nth); }
@@ -682,28 +684,51 @@ template <> inline float deq<T_NVFP4>(device const uchar* b, int ui, thread floa
 // lut[x >> 21] and lut[(x >> 10) & 2047] (fp16 pairs); the four weights of the step are those four values times d.
 // Same arithmetic as src/kernels/cuda/iq_kernels.cu (tq_states4 / tq_step) and ref_quant.cpp (deq_tq).
 template <int KB>
-static inline float deq_tq(device const uchar* b, int ui, thread float* q, threadgroup const uint* tab) {
+static inline void tq_states4(device const uchar* b, int ui, thread uint* s) {
     device const ushort* qs16 = (device const ushort*)(b + 2);
-    uint s[4];
     if (KB == 8) {
         const uint w01 = qs16[2 * ui], w23 = qs16[2 * ui + 1];
         const uint prev = b[2 + ((4 * ui + 31) & 31)];
         const uint b0 = w01 & 0xFFu, b1 = w01 >> 8, b2 = w23 & 0xFFu, b3 = w23 >> 8;
-        s[0] = (prev << 8) | b0;
-        s[1] = (b0 << 8) | b1;
-        s[2] = (b1 << 8) | b2;
-        s[3] = (b2 << 8) | b3;
+        s[0] = ((prev << 8) | b0) & 0x7FFFu;
+        s[1] = ((b0 << 8) | b1) & 0x7FFFu;
+        s[2] = ((b1 << 8) | b2) & 0x7FFFu;
+        s[3] = ((b2 << 8) | b3) & 0x7FFFu;
+    } else if (KB == 6) {
+        // NW = 12 ushorts, off3 = {168,144,120,96,72,48,24,0}, wb <= 10 (wb+1 never wraps), r in {0, 8}.
+        // Max 15-bit state bit is r + 18 + 14 <= 40 < 48: 3 ushorts and 32-bit funnel shift cover all 4 states.
+        const int off3 = (28 - 4 * ui) * 6, wb = off3 >> 4, r = off3 & 15;
+        const int wi2 = (ui == 0) ? 0 : wb + 2;
+        const uint lo = uint(qs16[wb]) | (uint(qs16[wb + 1]) << 16);
+        const uint hi = uint(qs16[wi2]);
+        const uint v0 = r ? ((lo >> 8) | (hi << 24)) : lo;
+        const uint v1 = r ? (hi >> 8) : hi;
+        s[3] = v0 & 0x7FFFu;
+        s[2] = (v0 >> 6) & 0x7FFFu;
+        s[1] = (v0 >> 12) & 0x7FFFu;
+        s[0] = ((v0 >> 18) | (v1 << 14)) & 0x7FFFu;
     } else {
-        constexpr int NW = 2 * KB;
-        const int off3 = (28 - 4 * ui) * KB, wb = off3 >> 4, r = off3 & 15;
-        const int wi1 = wb + 1 >= NW ? wb + 1 - NW : wb + 1;
-        const int wi2 = wb + 2 >= NW ? wb + 2 - NW : wb + 2;
-        const int wi3 = wb + 3 >= NW ? wb + 3 - NW : wb + 3;
-        const ulong v = ulong(qs16[wb]) | (ulong(qs16[wi1]) << 16) | (ulong(qs16[wi2]) << 32) | (ulong(qs16[wi3]) << 48);
-        for (int i = 0; i < 4; ++i) s[i] = uint(v >> (r + (3 - i) * KB)) & 0xFFFFu;
+        // KB == 7: NW = 14 ushorts, off3 = {196,168,140,112,84,56,28,0}, wb <= 12 (wb+1 never wraps), r in {0,4,8,12}.
+        // Max 15-bit state bit is r + 21 + 14 <= 47 < 48: 3 ushorts and 32-bit funnel shift cover all 4 states.
+        const int off3 = (28 - 4 * ui) * 7, wb = off3 >> 4, r = off3 & 15;
+        const int wi2 = (ui == 0) ? 0 : wb + 2;
+        const uint lo = uint(qs16[wb]) | (uint(qs16[wb + 1]) << 16);
+        const uint hi = uint(qs16[wi2]);
+        const uint v0 = r ? ((lo >> r) | (hi << (32 - r))) : lo;
+        const uint v1 = hi >> r;
+        s[3] = v0 & 0x7FFFu;
+        s[2] = (v0 >> 7) & 0x7FFFu;
+        s[1] = (v0 >> 14) & 0x7FFFu;
+        s[0] = ((v0 >> 21) | (v1 << 11)) & 0x7FFFu;
     }
+}
+
+template <int KB>
+static inline float deq_tq(device const uchar* b, int ui, thread float* q, threadgroup const uint* tab) {
+    uint s[4];
+    tq_states4<KB>(b, ui, s);
     for (int i = 0; i < 4; ++i) {
-        const uint x = (s[i] & 0x7FFFu) * 0x9e3779b1u;
+        const uint x = s[i] * 0x9e3779b1u;
         const float2 a = float2(as_type<half2>(g_tq(tab, x >> 21)));
         const float2 c = float2(as_type<half2>(g_tq(tab, (x >> 10) & 2047u)));
         q[4 * i] = a.x;

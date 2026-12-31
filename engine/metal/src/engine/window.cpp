@@ -2888,9 +2888,12 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             const std::string dnn = std::string("moe_down_") + std::to_string(dq2 ? 142 : td.type) + "_" +
                                     std::to_string(dl) + "_" + std::to_string(dr) + "_" + std::to_string(ds_);
             const mtl::Buffer& EW = st_->chunk(0);
-            const bool ct = metal_ctab();
+            const bool ct = metal_ctab() && !tq_;
+            const bool ct_dn = metal_ctab() && td.type < 144;
             mtl::Constants ac = mtl::Constants().b(20, true).b(23, ct);
+            mtl::Constants ac_dn = mtl::Constants().b(20, true).b(23, ct_dn);
             const std::string ak = std::string("#arena") + (ct ? "#ct" : "");
+            const std::string ak_dn = std::string("#arena") + (ct_dn ? "#ct" : "");
             auto make_gu = [&](const mtl::Buffer& pbuf, bool is_miss) {
                 mtl::Dispatch g;
                 g.p = P(lib_, gun, ac, gun + ak);
@@ -2906,7 +2909,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             };
             auto make_dn = [&](const mtl::Buffer& pbuf, bool is_miss) {
                 mtl::Dispatch dd;
-                dd.p = P(lib_, dnn, ac, dnn + ak);
+                dd.p = P(lib_, dnn, ac_dn, dnn + ak_dn);
                 dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(pbuf), mtl::Arg::V(a), mtl::Arg::B(h_)};
                 for (int c = -1; c < 3; ++c)
                     dd.args.push_back(c < 0 ? (is_miss ? mtl::Arg::B(smap_miss_, 0) : mtl::Arg::B(st_->smap(), (size_t) l * 512 * 4))
@@ -2942,7 +2945,8 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
                                              std::to_string(dl) + "_" + std::to_string(dr) + "_" + std::to_string(ds_));
         mtl::Dispatch g;
         const mtl::Buffer& EW = stream_ ? st_->chunk(0) : W_;
-        const bool ct = metal_ctab();
+        const bool ct = metal_ctab() && !tq_;
+        const bool ct_dn = metal_ctab() && td.type < 144;
         mtl::Constants ac = stream_ ? mtl::Constants().b(20, true) : mtl::Constants();
         ac.b(23, ct);
         const std::string ak = std::string(stream_ ? "#arena" : "") + (ct ? "#ct" : "");
@@ -2989,7 +2993,10 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             push(ds, hp);
         }
         mtl::Dispatch dd;
-        dd.p = (m16 && !stream_) ? P(lib_, dnn, {}, dnn) : P(lib_, dnn, ac, dnn + ak);
+        mtl::Constants ac_dn = stream_ ? mtl::Constants().b(20, true) : mtl::Constants();
+        ac_dn.b(23, ct_dn);
+        const std::string ak_dn = std::string(stream_ ? "#arena" : "") + (ct_dn ? "#ct" : "");
+        dd.p = (m16 && !stream_) ? P(lib_, dnn, {}, dnn) : P(lib_, dnn, ac_dn, dnn + ak_dn);
         dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(use_hprep ? hprep_ : h_), mtl::Arg::B(ye_),
                    mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(use_hprep ? hs16_ : h_)};
         if (m16) dd.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(h16_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a)};
@@ -5017,7 +5024,8 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
         const std::string dnn = "moe_down_" + std::to_string(dq2 ? 142 : td.type) + "_" + std::to_string(dl) + "_" +
                                 std::to_string(dr) + "_" + std::to_string(ds_);
         mtl::Dispatch g;
-        g.p = P(lib_, gun, mtl::Constants().b(23, metal_ctab()), gun + (metal_ctab() ? "#ct" : ""));
+        const bool ct_mtp = metal_ctab() && tgu.type < 144;
+        g.p = P(lib_, gun, mtl::Constants().b(23, ct_mtp), gun + (ct_mtp ? "#ct" : ""));
         g.args = {mtl::Arg::B(Wm_), mtl::Arg::B(XF_.b, XF_.plane_bytes() * xkind(tgu.type)), mtl::Arg::B(h_), mtl::Arg::B(plan_),
                   mtl::Arg::V(a), mtl::Arg::B(XF_.b, XF_.plane_bytes() * 4)};
         g.tg[0] = 32 * gs;
@@ -5454,7 +5462,8 @@ void Window::mtp_encode_batch(std::vector<mtl::Dispatch>& ds, const mtl::Buffer&
         const std::string dnn = "moe_down_" + std::to_string(dq2 ? 142 : td.type) + "_" + std::to_string(dl) + "_" +
                                 std::to_string(dr) + "_" + std::to_string(ds_);
         mtl::Dispatch g;
-        g.p = P(lib_, gun, mtl::Constants().b(23, metal_ctab()), gun + (metal_ctab() ? "#ct" : ""));
+        const bool ct_mtp = metal_ctab() && tgu.type < 144;
+        g.p = P(lib_, gun, mtl::Constants().b(23, ct_mtp), gun + (ct_mtp ? "#ct" : ""));
         g.args = {mtl::Arg::B(Wm_), mtl::Arg::B(XF_.b, XF_.plane_bytes() * xkind(tgu.type)), mtl::Arg::B(h_), mtl::Arg::B(plan_),
                   mtl::Arg::V(a), mtl::Arg::B(XF_.b, XF_.plane_bytes() * 4)};
         g.tg[0] = 32 * gs;
