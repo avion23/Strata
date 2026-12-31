@@ -183,6 +183,17 @@ class Launcher(unittest.TestCase):
         with mock.patch.object(R.Runner, "nemochonk_on_mac", return_value=True):
             self.assertEqual(r.resolved_vision(), "off")
 
+    def test_launch_notice_uses_metal_fit_rule_on_apple_silicon(self):
+        for model, ram, fits in (("GSQ-RCO-IQ3_XXS", 32.0, False), ("GSQ-RCO-IQ3_XXS", 64.0, True), ("Ultra", 64.0, False)):
+            with self.subTest(model=model, ram=ram):
+                vision = "on" if model == "Ultra" else "off"
+                drafting = "auto" if model == "Ultra" else "off"
+                mtp = "on" if model == "Ultra" else None
+                s = S.LaunchSettings(family="nemochonk", model=model, context=4096, vision=vision, drafting=drafting, mtp=mtp)
+                notes = S.check_nemochonk(s, vram_gb=None, ram_gb=ram, vendor="apple")
+                self.assertEqual(any("does not fit" in n.text for n in notes), not fits)
+                self.assertFalse(any("part read from the SSD" in n.text for n in notes))
+
     def test_the_notices_on_a_mac(self):
         s = S.LaunchSettings(family="nemochonk", model="Compact", vision="on", mtp="on")
         text = " | ".join(n.text for n in S.check_nemochonk(s, vram_gb=None, ram_gb=64.0, unified=True, vendor="apple", cards=[]))
