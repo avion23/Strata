@@ -6313,6 +6313,20 @@ def refuse_for_split(engine, req: dict) -> None:
         raise ValueError("logprobs: not supported by the all-cards split engine; start with --split-engine off")
 
 
+def _supported_sampling_defaults(engine, defaults: dict) -> dict:
+    """Drop saved sampling defaults the active engine refuses; explicit request fields still fail loud."""
+    if not defaults:
+        return {}
+    out = {}
+    for key, value in defaults.items():
+        try:
+            refuse_for_split(engine, {key: value})
+        except ValueError:
+            continue
+        out[key] = value
+    return out
+
+
 #: #7084: Inkling's thinking budget stays armed after a wrap-up, for a thinking turn the model opens again: at most this many tokens of it (or the budget, when smaller).
 #: 0 spends the budget once, as 0.2.21 did.
 INKLING_REWRAP_BUDGET = 512
@@ -9251,7 +9265,7 @@ class Service:
             self.model_arch, thinking,
             greedy=asks_greedy(sampling, self.shared, self.sampling_defaults),
         )
-        defaults = {**card, **self.sampling_defaults, **self.shared}
+        defaults = {**card, **_supported_sampling_defaults(self.engine, self.sampling_defaults), **self.shared}
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
@@ -11796,7 +11810,7 @@ def make_handler(svc: Service):
             card_defaults = {} if mtp_greedy_default(svc.model_arch, svc.has_mtp, svc.shared, svc.sampling_defaults) else \
                 model_card_sampling(svc.model_arch, True, greedy=asks_greedy(svc.shared, svc.sampling_defaults))
             defaults = {**card_defaults,
-                        **svc.sampling_defaults, **svc.shared}
+                        **_supported_sampling_defaults(svc.engine, svc.sampling_defaults), **svc.shared}
             names = {"repetition_penalty": "repeat_penalty", "penalty_last_n": "repeat_last_n"}
             params = {names.get(k, k): v for k, v in defaults.items()
                       if k in ("temperature", "top_p", "top_k", "min_p", "seed", "repetition_penalty",
@@ -14156,6 +14170,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                         cfg = text_only_after_reader_failure(cfg, _ve)
                         vision = None
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
+        if sampling_defaults:
+            kept = _supported_sampling_defaults(engine, sampling_defaults)
+            dropped = [k for k in sampling_defaults if k not in kept]
+            if dropped:
+                print(f"[strata] ignoring unsupported config sampling defaults for this engine: {', '.join(dropped)}", flush=True)
         warn_tight_ram(engine.info.get("arena_mib"))
         note = desktop_vram_note(cfg.get("backend"), engine.info.get("vram_free_mib"), engine.spawn[1],
                                  linux_desktop()) if not groups and not split else None
