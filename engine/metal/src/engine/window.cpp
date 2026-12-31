@@ -649,6 +649,8 @@ private:
     // The addresses never move (session pointers and cached graphs stay valid) and the mapping lives as long as the
     // process: unmapping under live Metal handles is the one unsafe thing here.
     bool kv_elastic_ = false;
+    bool kv_e8_ = false;   // STRATA_METAL_KV_E8=1: opt-in Hadamard-64 + 4-bit E8 KV cache (2x smaller K/V payload)
+    size_t kv_dim_bytes() const { return kv_e8_ ? (size_t) G_QD / 2 : (size_t) G_QD; }
     void* kvmap_ = nullptr;
     size_t kvmap_bytes_ = 0, kvoff_ = 0;
     mtl::Buffer kv_pool(size_t bytes);
@@ -1216,8 +1218,20 @@ private:
         const int32_t* src = live != nullptr && live->mrope.bytes > 0 ? live->mrope.as<int32_t>() : g_mrope_host;
         if (b > a) std::memcpy(mrope_.as<int32_t>() + a * 3, src + a * 3, (size_t) (b - a) * 12);
     }
-    mtl::Constants qsa_c() const { return mrope_on() ? mtl::Constants().b(24, true) : mtl::Constants(); }
-    std::string qsa_k() const { return mrope_on() ? "qsa_prep#mrope" : "qsa_prep"; }
+    mtl::Constants qsa_c() const {
+        mtl::Constants c;
+        if (mrope_on()) c.b(24, true);
+        if (kv_e8_) c.b(32, true);
+        return c;
+    }
+    std::string qsa_k() const {
+        std::string k = "qsa_prep";
+        if (mrope_on()) k += "#mrope";
+        if (kv_e8_) k += "#e8";
+        return k;
+    }
+    mtl::Constants qsa_e8c(mtl::Constants c = {}) const { return kv_e8_ ? c.b(32, true) : c; }
+    std::string qsa_e8k(const std::string& base) const { return kv_e8_ ? base + "#e8" : base; }
     int m5_layout_ = -1;   // the M5's matmul2d layout (coop_k4), asked once: the M4's tiles differ
     bool m5_layout() { if (m5_layout_ < 0) m5_layout_ = coop_k4() ? 1 : 0; return m5_layout_ == 1; }
     bool pc_setup(int C);
@@ -1562,7 +1576,10 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     bigs_ok_ = g_slot_cap > 0;
     const size_t NSET = 1 + (size_t) std::max(0, g_slot_cap);
     auto R256 = [](size_t b) { return (b + 255) / 256 * 256; };
-    st_gst_ = R256(GST_B); st_hist_ = R256(HIST_B); st_kq_ = R256((size_t) MAXC * G_QKV * G_QD);
+    kv_e8_ = std::getenv("STRATA_METAL_KV_E8") && std::string(std::getenv("STRATA_METAL_KV_E8")) == "1";
+    if (kv_e8_)
+        std::fprintf(stderr, "strata metal: Hadamard-64 + 4-bit E8 KV cache enabled (2x smaller K/V payload)\n");
+    st_gst_ = R256(GST_B); st_hist_ = R256(HIST_B); st_kq_ = R256((size_t) MAXC * G_QKV * kv_dim_bytes());
     st_sc_ = R256(2 * (size_t) MAXC * G_QKV * 4); st_tail_ = R256(TAIL_B); st_dead_ = R256(DEAD_B);
     st_pooled_ = R256(2 * (size_t) MB * G_ID); st_ple_ = R256(PLEH_B);
     // the set-0 view of a new buffer of `bytes` per set (or a plain buffer when there are no batch slots)
@@ -1577,7 +1594,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     if (kv_elastic_) {   // the 12 QSA layers' pools for every set, and the MTP draft layer's (mtp_load, after init)
         auto pg = [](size_t b) { return (b + 16383) / 16384 * 16384; };
         kvmap_bytes_ = 12 * (2 * pg(st_kq_ * NSET) + 2 * pg(st_sc_ * NSET) + pg(st_pooled_ * NSET)) +
-                       2 * pg((size_t) MAXC * G_QKV * G_QD) + 2 * pg(2 * (size_t) MAXC * G_QKV * 4) + pg(4 * (size_t) MB * G_ID);
+                       2 * pg((size_t) MAXC * G_QKV * kv_dim_bytes()) + 2 * pg(2 * (size_t) MAXC * G_QKV * 4) + pg(4 * (size_t) MB * G_ID);
         kvmap_ = mmap(nullptr, kvmap_bytes_, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
         if (kvmap_ == MAP_FAILED) { kvmap_ = nullptr; err = "metal window: the elastic K/V mapping failed"; return false; }
         std::fprintf(stderr, "strata metal: elastic K/V: %d cells reserved (%.2f GB of address space, mapped as the "
@@ -1685,8 +1702,8 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
             ghist_[0].push_back(SV(hbBig_, HIST_B, st_hist_, 2, 0));   // [set][parity]: the two parities side by side
             ghist_[1].push_back(SV(hbBig_, HIST_B, st_hist_, 2, 1));
         } else {
-            kq_.push_back(SV(kqBig_, (size_t) MAXC * G_QKV * G_QD, st_kq_, 1, 0, true));
-            vq_.push_back(SV(vqBig_, (size_t) MAXC * G_QKV * G_QD, st_kq_, 1, 0, true));
+            kq_.push_back(SV(kqBig_, (size_t) MAXC * G_QKV * kv_dim_bytes(), st_kq_, 1, 0, true));
+            vq_.push_back(SV(vqBig_, (size_t) MAXC * G_QKV * kv_dim_bytes(), st_kq_, 1, 0, true));
             ksc_.push_back(SV(kscBig_, 2 * (size_t) MAXC * G_QKV * 4, st_sc_, 1, 0, true));
             vsc_.push_back(SV(vscBig_, 2 * (size_t) MAXC * G_QKV * 4, st_sc_, 1, 0, true));
             tail_.push_back(SV(tailBig_, TAIL_B, st_tail_));
@@ -1700,8 +1717,8 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         ghist_[1].push_back(SV(hbBig_, HIST_B, st_hist_, 2, 1));
     }
     for (int k = 0; k < loop_extra_qsa(); ++k) {
-        kq_.push_back(SV(kqBig_, (size_t) MAXC * G_QKV * G_QD, st_kq_));
-        vq_.push_back(SV(vqBig_, (size_t) MAXC * G_QKV * G_QD, st_kq_));
+        kq_.push_back(SV(kqBig_, (size_t) MAXC * G_QKV * kv_dim_bytes(), st_kq_));
+        vq_.push_back(SV(vqBig_, (size_t) MAXC * G_QKV * kv_dim_bytes(), st_kq_));
         ksc_.push_back(SV(kscBig_, 2 * (size_t) MAXC * G_QKV * 4, st_sc_));
         vsc_.push_back(SV(vscBig_, 2 * (size_t) MAXC * G_QKV * 4, st_sc_));
         tail_.push_back(SV(tailBig_, TAIL_B, st_tail_));
@@ -2538,8 +2555,8 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         const mtl::Buffer& DD = rw ? deadBig_[(size_t) qi] : dead_[(size_t) qi];
         const mtl::Buffer& PL = rw ? pooledBig_[(size_t) qi] : pooled_[(size_t) qi];
         // (pictures in batch slots: each row reads its own slot's M-RoPE table in mropeBig_)
-        const mtl::Constants rcm = mrope_on() ? mtl::Constants().b(30, true).b(24, true) : rc;
-        d.p = rw ? P(lqsa_, "qsa_prep", rcm, mrope_on() ? "qsa_prep#rows#mrope" : "qsa_prep#rows")
+        const mtl::Constants rcm = qsa_e8c(mrope_on() ? mtl::Constants().b(30, true).b(24, true) : rc);
+        d.p = rw ? P(lqsa_, "qsa_prep", rcm, qsa_e8k(mrope_on() ? "qsa_prep#rows#mrope" : "qsa_prep#rows"))
                  : P(lqsa_, "qsa_prep", qsa_c(), qsa_k());
         d.args = {mtl::Arg::B(qfull_), mtl::Arg::B(kcur_), mtl::Arg::B(vcur_), mtl::Arg::B(iqr_),
                   save_ikr ? mtl::Arg::B(ikrL_, o_ikr) : mtl::Arg::B(ikr_),
@@ -2600,7 +2617,8 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
             if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
         }
         mtl::Dispatch at;
-        at.p = rw ? P(lqsa_, "qsa_attn", rc, "qsa_attn#rows") : P(lqsa_, "qsa_attn", {}, "qsa_attn");
+        at.p = rw ? P(lqsa_, "qsa_attn", qsa_e8c(rc), qsa_e8k("qsa_attn#rows"))
+                  : P(lqsa_, "qsa_attn", qsa_e8c(), qsa_e8k("qsa_attn"));
         at.args = {mtl::Arg::B(qcur_), mtl::Arg::B(KQ), mtl::Arg::B(VQ), mtl::Arg::B(KS),
                    mtl::Arg::B(VS), mtl::Arg::B(qids_), mtl::Arg::B(part_), mtl::Arg::V(a)};
         if (rw) at.args.push_back(mtl::Arg::B(rinfo_));
@@ -2611,7 +2629,8 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         push(ds, at);
         if (rec_) rec_->push_back({(int) ds.size() - 1, 0});
         mtl::Dispatch m;
-        m.p = rw ? P(lqsa_, "qsa_merge", rc, "qsa_merge#rows") : P(lqsa_, "qsa_merge", x16c(), x16k("qsa_merge"));
+        m.p = rw ? P(lqsa_, "qsa_merge", qsa_e8c(rc), qsa_e8k("qsa_merge#rows"))
+                 : P(lqsa_, "qsa_merge", qsa_e8c(x16c()), qsa_e8k(x16k("qsa_merge")));
         QsaArgs am = a;
         am.n_tok = MAXT;   // the plane stride
         m.args = {mtl::Arg::B(part_), mtl::Arg::B(qfull_), mtl::Arg::B(XQ_.b), mtl::Arg::V(am)};
@@ -4139,8 +4158,8 @@ void Window::alloc_set(SeqSet& o, bool real, int idx) {
             o.gh1.push_back(view_of(hbBig_[i], ((size_t) idx * 2 + 1) * st_hist_, HIST_B));
         }
         for (size_t j = 0; j < kq_.size(); ++j) {
-            o.kq.push_back(view_of(kqBig_[j], (size_t) idx * st_kq_, MAXC * G_QKV * G_QD));
-            o.vq.push_back(view_of(vqBig_[j], (size_t) idx * st_kq_, MAXC * G_QKV * G_QD));
+            o.kq.push_back(view_of(kqBig_[j], (size_t) idx * st_kq_, MAXC * G_QKV * kv_dim_bytes()));
+            o.vq.push_back(view_of(vqBig_[j], (size_t) idx * st_kq_, MAXC * G_QKV * kv_dim_bytes()));
             o.ksc.push_back(view_of(kscBig_[j], (size_t) idx * st_sc_, 2 * MAXC * G_QKV * 4));
             o.vsc.push_back(view_of(vscBig_[j], (size_t) idx * st_sc_, 2 * MAXC * G_QKV * 4));
             o.tail.push_back(view_of(tailBig_[j], (size_t) idx * st_tail_, TAIL_B));
@@ -4158,8 +4177,8 @@ void Window::alloc_set(SeqSet& o, bool real, int idx) {
         o.gh1.push_back(A(HIST_B));
     }
     for (size_t j = 0; j < kq_.size(); ++j) {
-        o.kq.push_back(A(MAXC * G_QKV * G_QD));
-        o.vq.push_back(A(MAXC * G_QKV * G_QD));
+        o.kq.push_back(A(MAXC * G_QKV * kv_dim_bytes()));
+        o.vq.push_back(A(MAXC * G_QKV * kv_dim_bytes()));
         o.ksc.push_back(A(2 * MAXC * 2 * 4));
         o.vsc.push_back(A(2 * MAXC * 2 * 4));
         o.tail.push_back(A(TAIL_B));
@@ -4304,8 +4323,8 @@ bool Window::slot_copy(bool into_slot, int b, int64_t upto, bool kv_only, std::s
     }
     }
     for (size_t j = 0; j < kq_.size(); ++j) {
-        cp(kq_[j], o.kq[j], cells * G_QKV * G_QD);
-        cp(vq_[j], o.vq[j], cells * G_QKV * G_QD);
+        cp(kq_[j], o.kq[j], cells * G_QKV * kv_dim_bytes());
+        cp(vq_[j], o.vq[j], cells * G_QKV * kv_dim_bytes());
         cp(ksc_[j], o.ksc[j], cells * G_QKV * 8);
         cp(vsc_[j], o.vsc[j], cells * G_QKV * 8);
         cp(pooled_[j], o.pooled[j], ((cells + 3) / 4 + 2) * G_ID * 2);
@@ -4324,7 +4343,14 @@ namespace { strata::core::QsaState* g_draft_state = nullptr; }   // the drafter'
 
 static void bind_qsa(strata::core::QsaState& st, const mtl::Buffer& kq, const mtl::Buffer& vq, const mtl::Buffer& ksc,
                      const mtl::Buffer& vsc, const mtl::Buffer* pooled, const mtl::Buffer* tail, const mtl::Buffer* dead,
-                     int64_t cells) {
+                     int64_t cells, bool kv_e8) {
+    if (kv_e8) {
+        st.kv_int8 = false; st.kv_q4 = false; st.kv_hybrid = false; st.kv_rot = false;
+        st.k_q = nullptr; st.v_q = nullptr; st.k_scale = nullptr; st.v_scale = nullptr;
+        st.k_pool = nullptr; st.v_pool = nullptr;
+        st.kv_mode = 0; st.n_pages = 0; st.n_slots = 0; st.max_cells = 0;
+        return;
+    }
     const int64_t page = strata::kernels::qsa_real_shapes().page_size;
     st.kv_int8 = true; st.kv_q4 = false; st.kv_hybrid = false; st.kv_rot = false;
     st.k_q = (int8_t*) kq.ptr; st.v_q = (int8_t*) vq.ptr;
@@ -4344,13 +4370,13 @@ void Window::bind_session(strata::core::SessionState& ss) {
     if (n != (int64_t) (G_NL / G_QI) || o != 0) return;   // a carved session: not this window's whole model (the looped core's extra slots stay the window's own)
     for (int64_t j = 0; j < n; ++j)
         bind_qsa(ss.qsa_states[(size_t) (o + j)], kq_[(size_t) j], vq_[(size_t) j], ksc_[(size_t) j], vsc_[(size_t) j],
-                 &pooled_[(size_t) j], &tail_[(size_t) j], &dead_[(size_t) j], max_cells_);
+                 &pooled_[(size_t) j], &tail_[(size_t) j], &dead_[(size_t) j], max_cells_, kv_e8_);
 }
 
 void Window::bind_draft(strata::core::QsaState& st) {
     if (mkq_.empty()) return;
     // the draft layer has no indexer (the snapshot saves no pooled rows for it); its tail/dead ring is not part of the image
-    bind_qsa(st, mkq_[0], mvq_[0], mksc_[0], mvsc_[0], nullptr, nullptr, nullptr, max_cells_);
+    bind_qsa(st, mkq_[0], mvq_[0], mksc_[0], mvsc_[0], nullptr, nullptr, nullptr, max_cells_, kv_e8_);
     if (mtp_ring_mask_) {
         const int64_t ring = (int64_t) mtp_ring_mask_ + 1;
         st.kv_ring_cells = ring;
@@ -4640,7 +4666,7 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
     };
     XEn_ = act(N); XHn_ = act(N);
     auto KA = [&](size_t bytes) { return kv_elastic_ ? kv_pool(bytes) : A(bytes); };
-    mkq_.push_back(KA((size_t) MMAXC * G_QKV * G_QD)); mvq_.push_back(KA((size_t) MMAXC * G_QKV * G_QD));
+    mkq_.push_back(KA((size_t) MMAXC * G_QKV * kv_dim_bytes())); mvq_.push_back(KA((size_t) MMAXC * G_QKV * kv_dim_bytes()));
     mksc_.push_back(KA(2 * (size_t) MMAXC * G_QKV * 4)); mvsc_.push_back(KA(2 * (size_t) MMAXC * G_QKV * 4));
     mtail_.push_back(A(TAIL_B)); mdead_.push_back(A(DEAD_B)); mpooled_.push_back(A(4096));
     {
@@ -4914,7 +4940,7 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
         QsaArgs qat = qa;
         qat.pos0 = (uint32_t) (attn_cells - 1);
         mtl::Dispatch at;
-        at.p = P(lqsa_, "qsa_attn", {}, "qsa_attn");
+        at.p = P(lqsa_, "qsa_attn", qsa_e8c(), qsa_e8k("qsa_attn"));
         at.args = {mtl::Arg::B(qcur_), mtl::Arg::B(mkq_[0]), mtl::Arg::B(mvq_[0]), mtl::Arg::B(mksc_[0]), mtl::Arg::B(mvsc_[0]),
                    mtl::Arg::B(mqids_, (size_t) slot * G_BUD * 4), mtl::Arg::B(part_), mtl::Arg::V(qat)};
         // qsa_merge derives this same runtime chunk count from attn_cells and reads only these partial slots.
@@ -4922,7 +4948,7 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
         at.grid[1] = G_QKV; at.grid[2] = 1; at.tg[0] = 256;
         push(ds, at);
         mtl::Dispatch m;
-        m.p = P(lqsa_, "qsa_merge", mtp_x16c(), mtp_x16k("qsa_merge"));
+        m.p = P(lqsa_, "qsa_merge", qsa_e8c(mtp_x16c()), qsa_e8k(mtp_x16k("qsa_merge")));
         QsaArgs am = qat;
         am.n_tok = MAXT;
         m.args = {mtl::Arg::B(part_), mtl::Arg::B(qfull_), mtl::Arg::B(XQ_.b), mtl::Arg::V(am)};
@@ -5204,7 +5230,7 @@ bool Window::ensure_mtp_ring(std::string& err) {
     }
     const size_t NSET = 1 + (size_t) std::max(0, g_slot_cap);
     auto R256 = [](size_t b) { return (b + 255) / 256 * 256; };
-    st_mkq_ = R256((size_t) kMtpRingCells * G_QKV * G_QD);
+    st_mkq_ = R256((size_t) kMtpRingCells * G_QKV * kv_dim_bytes());
     st_msc_ = R256(2 * (size_t) kMtpRingCells * G_QKV * 4);
     auto A = [&](size_t bytes) { return cx_->alloc(bytes); };
     mkqBig_ = A(st_mkq_ * NSET);
@@ -5338,7 +5364,7 @@ void Window::mtp_encode_batch(std::vector<mtl::Dispatch>& ds, const mtl::Buffer&
     QsaArgs qa{0, 0, (uint32_t) kMtpRingCells, (uint32_t) n, eps_};
     {
         mtl::Dispatch d;
-        d.p = P(lqsa_, "qsa_prep", rc, "qsa_prep#rows");
+        d.p = P(lqsa_, "qsa_prep", qsa_e8c(rc), qsa_e8k("qsa_prep#rows"));
         d.args = {mtl::Arg::B(qfull_), mtl::Arg::B(kcur_), mtl::Arg::B(vcur_), mtl::Arg::B(midx_), mtl::Arg::B(midx_, G_IQR * 4),
                   mtl::Arg::B(mnorm_, NM(L + "self_attn.q_norm.weight")), mtl::Arg::B(mnorm_, NM(L + "self_attn.k_norm.weight")),
                   mtl::Arg::B(mnorm_, NM(L + "self_attn.indexer.q_layernorm.weight")),
@@ -5353,13 +5379,13 @@ void Window::mtp_encode_batch(std::vector<mtl::Dispatch>& ds, const mtl::Buffer&
     {
         const size_t qids_off = (size_t) (slice - 1) * MAXT * G_BUD * 4;
         mtl::Dispatch at;
-        at.p = P(lqsa_, "qsa_attn", rc, "qsa_attn#rows");
+        at.p = P(lqsa_, "qsa_attn", qsa_e8c(rc), qsa_e8k("qsa_attn#rows"));
         at.args = {mtl::Arg::B(qcur_), mtl::Arg::B(mkqBig_), mtl::Arg::B(mvqBig_), mtl::Arg::B(mkscBig_), mtl::Arg::B(mvscBig_),
                    mtl::Arg::B(mqids_b_, qids_off), mtl::Arg::B(part_), mtl::Arg::V(qa), mtl::Arg::B(mrinfo_attn_, ri_off)};
         at.grid[0] = (uint32_t) ((kMtpRingCells + 63) / 64); at.grid[1] = G_QKV; at.grid[2] = n; at.tg[0] = 256;
         push(ds, at);
         mtl::Dispatch m;
-        m.p = P(lqsa_, "qsa_merge", rc, "qsa_merge#rows");
+        m.p = P(lqsa_, "qsa_merge", qsa_e8c(rc), qsa_e8k("qsa_merge#rows"));
         QsaArgs am = qa;
         am.n_tok = MAXT;
         m.args = {mtl::Arg::B(part_), mtl::Arg::B(qfull_), mtl::Arg::B(XQ_.b), mtl::Arg::V(am), mtl::Arg::B(mrinfo_attn_, ri_off)};
@@ -6082,7 +6108,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                       (uint32_t) (((pos0 + t0 + ns) / 4 + 1 + 63) / 64), (ns + 15) / 16, 128);
                 D(PP(p.lqsa, "qsa_topk"), {mtl::Arg::B(p.scores), mtl::Arg::B(p.qids, (size_t) t0 * G_BUD * 4), mtl::Arg::V(as)}, ns, 1, 1024);
             }
-            if (p.flash) {
+            if (!kv_e8_ && p.flash) {
                 const uint32_t nq = (uint32_t) T * G_QOUT;
                 D(PP(p.lqsa, "qsa_q_f16"), {mtl::Arg::B(p.qcur), mtl::Arg::B(p.qcurh), mtl::Arg::V(nq)}, (nq + 255) / 256, 1, 256);
                 D(PP(p.lqsa, "qsa_flash", mtl::Constants().b(7, p.k4), "qsa_flash"),
@@ -6096,11 +6122,13 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                     QsaArgs as{(uint32_t) (pos0 + t0), 0, (uint32_t) max_cells_, (uint32_t) ns, eps_};
                     const uint32_t max_w = std::min<uint32_t>((uint32_t) (pos0 + t0 + ns), (uint32_t) G_BUD);
                     const uint32_t nch = std::max<uint32_t>(1u, (max_w + geo::QCH - 1) / geo::QCH);
-                    D(PP(p.lqsa, "qsa_attn"), {mtl::Arg::B(p.qcur, (size_t) t0 * G_QOUT * 4), mtl::Arg::B(kq_[(size_t) qi]),
+                    D(PP(p.lqsa, "qsa_attn", qsa_e8c(), qsa_e8k("qsa_attn")),
+                      {mtl::Arg::B(p.qcur, (size_t) t0 * G_QOUT * 4), mtl::Arg::B(kq_[(size_t) qi]),
                                                mtl::Arg::B(vq_[(size_t) qi]), mtl::Arg::B(ksc_[(size_t) qi]), mtl::Arg::B(vsc_[(size_t) qi]),
                                                mtl::Arg::B(p.qids, (size_t) t0 * G_BUD * 4), mtl::Arg::B(p.part), mtl::Arg::V(as)},
                       nch, G_QKV, 256, (uint32_t) ns);
-                    D(PP(p.lqsa, "qsa_merge"), {mtl::Arg::B(p.part), mtl::Arg::B(p.qfull, (size_t) t0 * G_QFULL * 4),
+                    D(PP(p.lqsa, "qsa_merge", qsa_e8c(), qsa_e8k("qsa_merge")),
+                      {mtl::Arg::B(p.part), mtl::Arg::B(p.qfull, (size_t) t0 * G_QFULL * 4),
                                                 mtl::Arg::B(p.XQ, (size_t) t0 * G_QOUT * 4), mtl::Arg::V(as)}, G_QH, ns, 256);
                 }
                 act16(p.XQ, p.xqh, (size_t) T * G_QOUT);

@@ -74,6 +74,94 @@ constant bool QSA_ROWS_C [[function_constant(30)]];
 constant bool qsa_rows = is_function_constant_defined(QSA_ROWS_C) && QSA_ROWS_C;
 constant uint QSA_RING_MASK [[function_constant(31)]];
 constant uint qsa_ring_mask = is_function_constant_defined(QSA_RING_MASK) ? QSA_RING_MASK : 0u;
+constant bool QSA_KV_E8 [[function_constant(32)]];
+constant bool qsa_kv_e8 = is_function_constant_defined(QSA_KV_E8) && QSA_KV_E8;
+// Balanced 64-bit Rademacher sign mask (32 ones, 32 zeros; fractional bits of sqrt(2)).
+constant ulong kQsaHadSign64 = 0x6A09E667F3BCC908ULL;
+
+static inline float qsa_had_sign(ushort idx) {
+    return ((kQsaHadSign64 >> (idx & 63u)) & 1ULL) ? -1.0f : 1.0f;
+}
+
+// Normalized 64-wide Walsh-Hadamard transform on a 256-thread row (4 independent 64-dim blocks).
+// Ends with a threadgroup barrier so callers may immediately reuse `row`.
+static inline float fwht64_core(float x, threadgroup float* row, ushort tid, ushort lane) {
+    for (ushort s = 1u; s < 32u; s <<= 1u) {
+        const float peer = simd_shuffle_xor(x, s);
+        x = (lane & s) ? (peer - x) : (x + peer);
+    }
+    row[tid] = x;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float peer = row[tid ^ 32u];
+    const float out = ((tid & 32u) ? (peer - x) : (x + peer)) * 0.125f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return out;
+}
+
+static inline float fwht64_fwd(float x, threadgroup float* row, ushort tid, ushort lane) {
+    return fwht64_core(x * qsa_had_sign(tid), row, tid, lane);
+}
+
+static inline float fwht64_inv(float x, threadgroup float* row, ushort tid, ushort lane) {
+    return fwht64_core(x, row, tid, lane) * qsa_had_sign(tid);
+}
+
+// Exact bounded Conway-Sloane projection onto D_8 intersected with [-8, 7]^8.
+static inline float d8_proj_bounded(thread const float y[8], thread int z[8]) {
+    int parity = 0;
+    int best_j = 0;
+    int best_st = 1;
+    float best_derr = 1e30f;
+    for (int j = 0; j < 8; ++j) {
+        const int zi = clamp(int(rint(y[j])), -8, 7);
+        const float r = y[j] - float(zi);
+        z[j] = zi;
+        parity ^= (zi & 1);
+        int st = (r >= 0.0f) ? 1 : -1;
+        if (zi == 7 && st > 0) st = -1;
+        if (zi == -8 && st < 0) st = 1;
+        const float d_err = 1.0f - 2.0f * float(st) * r;
+        if (d_err < best_derr) {
+            best_derr = d_err;
+            best_j = j;
+            best_st = st;
+        }
+    }
+    if (parity != 0) z[best_j] += best_st;
+    float err = 0.0f;
+    for (int j = 0; j < 8; ++j) {
+        const float d = y[j] - float(z[j]);
+        err = fma(d, d, err);
+    }
+    return err;
+}
+
+// Zero-LUT 1-to-1 bijection for 8D E_8 lattice vectors into 32 bits (4 b/d):
+// bits 0..27: q[0..6] (4 bits each, biased by +8); bit 28: coset h (0 or 0.5);
+// bits 29..31: q[7] >> 1 (LSB of q[7] is recovered uniquely from D_8 even parity).
+static inline uint e8_encode4(thread const float u[8]) {
+    int z0[8], z1[8];
+    float u_half[8];
+    for (int j = 0; j < 8; ++j) u_half[j] = u[j] - 0.5f;
+    const float e0 = d8_proj_bounded(u, z0);
+    const float e1 = d8_proj_bounded(u_half, z1);
+    const uint h = (e1 < e0) ? 1u : 0u;
+    uint w = h << 28u;
+    for (int j = 0; j < 7; ++j) {
+        const uint qj = uint((h ? z1[j] : z0[j]) + 8);
+        w |= qj << (4u * uint(j));
+    }
+    const uint q7 = uint((h ? z1[7] : z0[7]) + 8);
+    w |= (q7 & 0xEu) << 28u;
+    return w;
+}
+
+static inline float e8_decode_elem(uint w, uint j, float sc) {
+    const uint q = (j == 7u) ? (((w >> 28u) & 0xEu) | (popcount(w & 0x01111111u) & 1u))
+                             : ((w >> (4u * j)) & 0xFu);
+    const float shift = (w & (1u << 28u)) ? -7.5f : -8.0f;
+    return (float(q) + shift) * sc;
+}
 // QSA_ROWS (function constant 30): the rows of the window are DIFFERENT sequences (batch slots), one token each, each at its own
 // cell and in its own slot of the caches.  A buffer rinfo (uint) carries the strides between the slots' caches, in elements:
 // [0] kq / vq (chars), [1] ksc / vsc (halves), [2] tail, [3] dead, [4] pooled (floats), [5] GDN state (floats), [6] conv history
@@ -189,28 +277,47 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
     }
     if (r < QH) {
         const float x = qfull[(t * QH + r) * 2 * QD + tid];
-        const float o = norm_rope(x, 0.0f, qn, row, part, tid, sg, lane, QD, a.eps, cs, absp, true, mt);
+        float o = norm_rope(x, 0.0f, qn, row, part, tid, sg, lane, QD, a.eps, cs, absp, true, mt);
+        if (qsa_kv_e8) o = fwht64_fwd(o, row, tid, lane);
         qcur[(t * QH + r) * QD + tid] = o;
     } else if (r < QH + 2 * QKV) {
         const bool isv = r >= QH + QKV;
         const int h = r - QH - (isv ? QKV : 0);
         float x = (isv ? vcur : kcur)[(t * QKV + h) * QD + tid];
         if (!isv) x = norm_rope(x, 0.0f, kn, row, part, tid, sg, lane, QD, a.eps, cs, absp, true, mt);
-        // int8 with an fp16 scale per 64 values: groups = simdgroup pairs (64 threads)
+        if (qsa_kv_e8) x = fwht64_fwd(x, row, tid, lane);
+        // per-64-dim block scale: groups = simdgroup pairs (64 threads)
         float m = simd_max(fabs(x));
         if (lane == 0) amax[sg] = m;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const int g = tid >> 6;
-        m = max(amax[2 * g], amax[2 * g + 1]);
-        const half sh = half(m / 127.0f);
-        const float sf = float(sh);
-        int q = 0;
-        if (sf > 0.0f) q = clamp(int(rint(x / sf)), -127, 127);
         const uint wcell = qsa_ring_mask ? (cell & qsa_ring_mask)
                          : ((qsa_rows && a.max_cells > 0u && a.max_cells <= 1024u) ? (cell % a.max_cells) : cell);
         const uint rowi = wcell * QKV + uint(h);
-        (isv ? vqr : kqr)[rowi * QD + tid] = char(q);
-        if ((tid & 63) == 0) (isv ? vscr : kscr)[rowi * 4 + g] = sh;
+        if (qsa_kv_e8) {
+            row[tid] = x;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < 32u) {
+                const uint g = tid >> 3u;
+                const float mg = max(amax[2u * g], amax[2u * g + 1u]);
+                const half sh = half(mg * (1.0f / 6.95f));
+                const float sf = float(sh);
+                const float inv = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
+                float u[8];
+                for (int j = 0; j < 8; ++j) u[j] = clamp(row[tid * 8u + uint(j)] * inv, -7.0f, 7.0f);
+                const uint word = (sf > 0.0f) ? e8_encode4(u) : 0x88888888u;
+                ((device uint*)(isv ? vqr : kqr))[rowi * 32u + tid] = word;
+                if ((tid & 7u) == 0u) (isv ? vscr : kscr)[rowi * 4u + g] = sh;
+            }
+        } else {
+            const int g = tid >> 6;
+            m = max(amax[2 * g], amax[2 * g + 1]);
+            const half sh = half(m / 127.0f);
+            const float sf = float(sh);
+            int q = 0;
+            if (sf > 0.0f) q = clamp(int(rint(x / sf)), -127, 127);
+            (isv ? vqr : kqr)[rowi * QD + tid] = char(q);
+            if ((tid & 63) == 0) (isv ? vscr : kscr)[rowi * 4 + g] = sh;
+        }
     } else {
         const int h = r - QH - 2 * QKV;
         const float x = tid < ID ? iqraw[(t * IH + h) * ID + tid] : 0.0f;
@@ -409,9 +516,10 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
         return;
     }
     const int nc = min(QCH, int(width) - c0);
-    // Map tid -> (slot, qlane) where lane l owns dims 4*l..4*l+3 (slots 0..3) and 128+4*l..128+4*l+3 (slots 4..7)
-    const int q_slot = ((tid >> 7) << 2) | (tid & 3);
-    const int q_lane = (tid & 127) >> 2;
+    // INT8: lane owns dims 4*l..4*l+3 (slots 0..3) and 128+4*l..128+4*l+3 (slots 4..7).
+    // E8:   lane owns one 8D E8 block 8*l..8*l+7 (slots 0..7).
+    const int q_slot = qsa_kv_e8 ? int(tid & 7u) : (((tid >> 7) << 2) | (tid & 3));
+    const int q_lane = qsa_kv_e8 ? int(tid >> 3u) : ((tid & 127) >> 2);
     for (int h = 0; h < HPG; ++h) qs[h][q_slot][q_lane] = qcur[(t * QH + g * HPG + h) * QD + tid];
     for (int i = tid; i < QCH * 4; i += 256) {
         const int c = i >> 2, sb = i & 3;
@@ -422,13 +530,23 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
         vs[c][sb] = float(vsc[rowi * 4 + sb]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // scores: simdgroup sg takes cells sg, sg + 8, ...; each lane loads two coalesced char4 vectors (0..127 and 128..255)
+    // scores: simdgroup sg takes cells sg, sg + 8, ...
     const int ksb0 = lane >> 4, ksb1 = 2 + (lane >> 4);
     for (int c = sg; c < nc; c += 8) {
         const uint rowi = uint(cid[c]) * QKV + uint(g);
-        device const char* kr = kq + rowi * QD;
-        const float4 k0 = float4(*(device const char4*)(kr + lane * 4)) * ks[c][ksb0];
-        const float4 k1 = float4(*(device const char4*)(kr + 128 + lane * 4)) * ks[c][ksb1];
+        float4 k0, k1;
+        if (qsa_kv_e8) {
+            const uint w = ((device const uint*)kq)[rowi * 32u + lane];
+            const float sc = ks[c][lane >> 3u];
+            const float shift = (w & (1u << 28u)) ? -7.5f : -8.0f;
+            const uint q7 = ((w >> 28u) & 0xEu) | (popcount(w & 0x01111111u) & 1u);
+            k0 = (float4(w & 0xFu, (w >> 4u) & 0xFu, (w >> 8u) & 0xFu, (w >> 12u) & 0xFu) + shift) * sc;
+            k1 = (float4((w >> 16u) & 0xFu, (w >> 20u) & 0xFu, (w >> 24u) & 0xFu, q7) + shift) * sc;
+        } else {
+            device const char* kr = kq + rowi * QD;
+            k0 = float4(*(device const char4*)(kr + lane * 4)) * ks[c][ksb0];
+            k1 = float4(*(device const char4*)(kr + 128 + lane * 4)) * ks[c][ksb1];
+        }
         for (int h = 0; h < HPG; ++h) {
             float d = fma(qs[h][0][lane], k0.x, 0.0f);
             d = fma(qs[h][1][lane], k0.y, d);
@@ -461,6 +579,8 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     // acc[h][j] = sum_c p[h][c] v[c][j]: thread = dim j; unrolled x4 to overlap vq loads & use staged vs
     const int vsb = tid >> 6;
+    const uint vb = tid >> 3u, vj = tid & 7u;
+    device const uint* vqu = (device const uint*)vq;
     float acc[HPG];
     for (int h = 0; h < HPG; ++h) acc[h] = 0.0f;
     int c = 0;
@@ -469,10 +589,10 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
         const uint r1 = uint(cid[c + 1]) * QKV + uint(g);
         const uint r2 = uint(cid[c + 2]) * QKV + uint(g);
         const uint r3 = uint(cid[c + 3]) * QKV + uint(g);
-        const float v0 = float(vq[r0 * QD + tid]) * vs[c][vsb];
-        const float v1 = float(vq[r1 * QD + tid]) * vs[c + 1][vsb];
-        const float v2 = float(vq[r2 * QD + tid]) * vs[c + 2][vsb];
-        const float v3 = float(vq[r3 * QD + tid]) * vs[c + 3][vsb];
+        const float v0 = qsa_kv_e8 ? e8_decode_elem(vqu[r0 * 32u + vb], vj, vs[c][vsb]) : float(vq[r0 * QD + tid]) * vs[c][vsb];
+        const float v1 = qsa_kv_e8 ? e8_decode_elem(vqu[r1 * 32u + vb], vj, vs[c + 1][vsb]) : float(vq[r1 * QD + tid]) * vs[c + 1][vsb];
+        const float v2 = qsa_kv_e8 ? e8_decode_elem(vqu[r2 * 32u + vb], vj, vs[c + 2][vsb]) : float(vq[r2 * QD + tid]) * vs[c + 2][vsb];
+        const float v3 = qsa_kv_e8 ? e8_decode_elem(vqu[r3 * 32u + vb], vj, vs[c + 3][vsb]) : float(vq[r3 * QD + tid]) * vs[c + 3][vsb];
         for (int h = 0; h < HPG; ++h) {
             const float4 sv = *(threadgroup const float4*)(&s[h][c]);
             acc[h] = fma(sv.x, v0, acc[h]);
@@ -483,7 +603,7 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
     }
     for (; c < nc; ++c) {
         const uint rowi = uint(cid[c]) * QKV + uint(g);
-        const float v = float(vq[rowi * QD + tid]) * vs[c][vsb];
+        const float v = qsa_kv_e8 ? e8_decode_elem(vqu[rowi * 32u + vb], vj, vs[c][vsb]) : float(vq[rowi * QD + tid]) * vs[c][vsb];
         for (int h = 0; h < HPG; ++h) acc[h] = fma(s[h][c], v, acc[h]);
     }
     for (int h = 0; h < HPG; ++h) {
@@ -530,6 +650,7 @@ kernel void qsa_merge(device const float* part [[buffer(0)]], device const float
     // are NaN; a bare divide then writes a canonical qNaN into xp and from there into the residual stream.  Nothing
     // to attend to means zero, which is what the rest of the path assumes.  (L > 0 is false for NaN as well.)
     o = (L > 0.0f) ? o / L : 0.0f;
+    if (qsa_kv_e8) o = fwht64_inv(o, msum, tid, lane);
     const float gate = qfull[(t * QH + h) * 2 * QD + QD + tid];
     const float y = o * (1.0f / (1.0f + exp(-gate)));
     // prepared planes (xprep layout) of the n = QH * QD vector
