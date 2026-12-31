@@ -456,7 +456,9 @@ kernel void qsa_q_f16(device const float* q [[buffer(0)]], device half* qh [[buf
 // pass, bitwise the same halves, and no other plane or sum).  grid (QH, n_tok), 256 threads.
 kernel void qsa_merge_h(device const float* part [[buffer(0)]], device const float* qfull [[buffer(1)]],
                         device half* xh [[buffer(2)]], constant QsaArgs& a [[buffer(3)]],
-                        uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
+                        uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                        ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float hrow[256];
     const int h = int(tg.x), t = int(tg.y);
     const int nchunks = (QBUDGET + QCH - 1) / QCH;
     const uint n_kv = a.pos0 + uint(t) + 1, width = min(n_kv, uint(QBUDGET));
@@ -472,6 +474,7 @@ kernel void qsa_merge_h(device const float* part [[buffer(0)]], device const flo
         o = fma(q[tid], e, o);
     }
     o = (L > 0.0f) ? o / L : 0.0f;   // an empty row (M stays -INFINITY) makes exp(-inf - -inf) NaN; see qsa.metal
+    if (qsa_kv_e8) o = fwht64_inv(o, hrow, tid, lane);
     const float gate = qfull[(t * QH + h) * 2 * QD + QD + tid];
     const float y = o * (1.0f / (1.0f + exp(-gate)));
     xh[(uint(t) * QH + uint(h)) * QD + tid] = half(y);
