@@ -463,6 +463,22 @@ class NemochonkServeE2E(unittest.TestCase):
             self.assertFalse(h.record_path.exists() and h.record_path.read_text().strip())
             post_json(f"{h.base}/v1/chat/completions", {**base, "presence_penalty": 0, "frequency_penalty": 0, "repetition_penalty": 1.0})     # the "off" values are fine; min_p is taken
 
+    def test_unsupported_config_sampling_defaults_are_ignored_but_explicit_requests_still_400(self):
+        saved = {"repetition_penalty": 1.1, "presence_penalty": 0.5, "frequency_penalty": 0.5, "min_p": 0.005}
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["ok" + EOS] * 2, cfg_extra={"sampling": saved}) as h:
+            probe = {"model": "nemochonk-ultra", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1, "temperature": 0, "stream": False}
+            self.assertEqual(post_json(f"{h.base}/v1/chat/completions", probe)["choices"][0]["message"]["content"], "o")
+            post_json(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})
+            gen_head = " ".join(h.gens()[-1][0])
+            self.assertIn("min_p=0.005", gen_head)
+            props = get_json(f"{h.base}/props")["default_generation_settings"]["params"]
+            for bad in ("repeat_penalty", "repetition_penalty", "presence_penalty", "frequency_penalty"):
+                self.assertNotIn(bad, props)
+            self.assertEqual(props.get("min_p"), 0.005)
+            code, err = post_error(f"{h.base}/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "repetition_penalty": 1.1})
+            self.assertEqual(code, 400)
+            self.assertIn("repetition_penalty", json.dumps(err))
+
     def test_a_picture_is_a_400_until_the_engine_reads_them(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td, Harness(Path(td), ["x" + EOS]) as h:
             png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg=="

@@ -276,9 +276,15 @@ class KindTest(unittest.TestCase):
         K.refuse(Eng(), {"min_p": 0, "repetition_penalty": 1.0, "presence_penalty": 0.0, "temperature": 0.7})
         with self.assertRaisesRegex(ValueError, "logprobs"):
             K.refuse(Eng(), {"logprobs": True, "top_logprobs": 2})
-        from serve.server import refuse_for_split
+        from serve.server import _supported_sampling_defaults, refuse_for_split
         with self.assertRaisesRegex(ValueError, "min_p"):
             refuse_for_split(Eng(), {"min_p": 0.2})
+        self.assertEqual(_supported_sampling_defaults(
+            Eng(), {"temperature": 0.7, "min_p": 0.1, "repetition_penalty": 1.1, "presence_penalty": 0.5, "frequency_penalty": 0.5}
+        ), {"temperature": 0.7})
+        neutral = {"min_p": 0, "repetition_penalty": 1.0, "presence_penalty": 0.0, "frequency_penalty": 0.0}
+        self.assertEqual(_supported_sampling_defaults(Eng(), neutral), neutral)
+        self.assertEqual(_supported_sampling_defaults(Other(), {"repetition_penalty": 1.1, "min_p": 0.1}), {"repetition_penalty": 1.1, "min_p": 0.1})
 
     def test_stats_view(self):
         v = K.stats_view({"tier": "C", "vram_ranks": 22, "ram_ranks": 83, "ssd_ranks": 407, "dyn_slots": 222, "lookahead_k": 4, "prefetch": 1, "turbo_ssd": 0, "spec": "off"},
