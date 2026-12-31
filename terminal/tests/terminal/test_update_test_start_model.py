@@ -42,6 +42,25 @@ class DiscoverRunConfigCase(unittest.TestCase):
         deep = self.config("deepseek", exe="x", arch="deepseek41")
         self.assertIsNone(self.discover(("deepseek-v4.1-flash", deep)))
 
+    def test_glimmer_is_skipped_for_general_engine_and_classified_by_exe_or_arch(self):
+        glimmer = self.config("glimmer", exe="component:strata-engine", arch="muse-glimmer")
+        qwen = self.config("qwen", exe="C:/e/engine/strata.exe")
+        self.assertIsNone(self.discover(("glimmer", glimmer)))
+        self.assertEqual(self.discover(("glimmer", glimmer), ("qwen", qwen)), Path(qwen))
+        with mock.patch.object(models, "list_installed", return_value={"models": [{"id": "glimmer", "component_status": "present", "source_config": glimmer}]}), \
+                mock.patch("strata_control.profiles.list_profiles", return_value=[]):
+            self.assertEqual(updater.discover_run_config(component_id="strata-glimmer"), Path(glimmer))
+        self.assertEqual(updater._config_component_id({"exe": "component:strata-engine", "arch": "glimmer"}), "strata-glimmer")
+        self.assertEqual(updater._config_component_id({"exe": r"C:\shapes\glimmer\engine\strata-glimmer.exe"}), "strata-glimmer")
+        self.assertEqual(updater._config_component_id({"exe": "/opt/strata/strata-muse"}), "strata-glimmer")
+        self.assertEqual(updater._config_component_id({"exe": "component:strata-muse"}), "strata-glimmer")
+        self.assertEqual(updater._config_component_id({"exe": "/opt/strata/strata-muse-ref"}), "strata-engine")
+
+    def test_shape_engine_aliases_by_exe_and_arch(self):
+        self.assertEqual(updater._config_component_id({"exe": "/opt/strata/strata-q4-lite"}), "strata-q4-lite")
+        self.assertEqual(updater._config_component_id({"exe": "component:strata-engine", "arch": "hy4-flash"}), "strata-hy4")
+        self.assertEqual(updater._config_component_id({"exe": "component:strata-engine", "arch": "dsv41"}), "strata-dsv41")
+
     def test_other_and_unreadable_configs_are_still_used(self):
         qwen = self.config("qwen", exe="C:/e/engine/strata.exe")
         broken = self.root / "strata-broken.json"

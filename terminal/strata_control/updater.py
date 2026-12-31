@@ -1224,6 +1224,29 @@ def stage_engine(ctx: Context, feed: feedmod.Feed, pkg: feedmod.EnginePackage, a
 _SHAPE_ONLY_FLAGS = frozenset({"--engram", "--dspark", "--dfly-override", "--vram-experts-gb", "--ram-experts-gb", "--ssd-experts"})
 
 
+_COMPONENT_ALIASES = {"strata-muse": "strata-glimmer"}
+_EXE_COMPONENT_PREFIXES = (
+    ("strata-hy4", "strata-hy4"),
+    ("strata-inkling", "strata-inkling"),
+    ("strata-ling32", "strata-ling32"),
+    ("strata-nemochonk", "strata-nemochonk"),
+    ("strata-glimmer", "strata-glimmer"),
+    ("strata-muse", "strata-glimmer"),
+    ("strata-dsv41", "strata-dsv41"),
+    ("strata-q4-lite", "strata-q4-lite"),
+)
+_ARCH_COMPONENT = {
+    "hy4flash": "strata-hy4", "hy4": "strata-hy4", "hy4-flash": "strata-hy4",
+    "inkling2": "strata-inkling", "inkling2_loop": "strata-inkling",
+    "ling32": "strata-ling32",
+    "nemochonk": "strata-nemochonk",
+    "muse-glimmer": "strata-glimmer", "glimmer": "strata-glimmer",
+    "deepseek41": "strata-dsv41", "deepseek4": "strata-dsv41",
+    "deepseek-v4.1-flash": "strata-dsv41", "dsv41": "strata-dsv41",
+    "qwen4exp_q4_lite": "strata-q4-lite",
+}
+
+
 def _config_component_id(source) -> str:
     """Which engine component (`strata-engine`, `strata-hy4`, `strata-inkling`, ...) a saved run config targets (#6589, #6623).
 
@@ -1241,32 +1264,17 @@ def _config_component_id(source) -> str:
     exe = str(cfg.get("exe") or "").strip()
     if ec.is_reference(exe):
         comp = ec.reference_component(exe)                       # "component:strata-q4-lite/strata-q4-lite" names the same component as the plain reference
+        comp = _COMPONENT_ALIASES.get(comp, comp)
         if comp and comp != ec.COMPONENT_ID:
             return comp
     exe_base = exe.replace("\\", "/").rsplit("/", 1)[-1].lower()
-    if exe_base.startswith("strata-hy4"):
-        return "strata-hy4"
-    if exe_base.startswith("strata-inkling"):
-        return "strata-inkling"
-    if exe_base.startswith("strata-ling32"):
-        return "strata-ling32"
-    if exe_base.startswith("strata-nemochonk"):
-        return "strata-nemochonk"
-    if exe_base.startswith("strata-dsv41"):
-        return "strata-dsv41"
+    if not exe_base.startswith("strata-muse-ref"):
+        for prefix, comp in _EXE_COMPONENT_PREFIXES:
+            if exe_base.startswith(prefix):
+                return comp
     arch = str(cfg.get("arch") or "").strip().lower()
-    if arch in ("hy4flash", "hy4"):
-        return "strata-hy4"
-    if arch in ("inkling2", "inkling2_loop"):
-        return "strata-inkling"
-    if arch == "ling32":
-        return "strata-ling32"
-    if arch == "nemochonk":
-        return "strata-nemochonk"
-    if arch in ("deepseek41", "deepseek4", "deepseek-v4.1-flash"):
-        return "strata-dsv41"
-    if arch == "qwen4exp_q4_lite":                       # Qwen4-35B-A3B: the shape engine of q4_lite (strata_control/qwen4_family.py COMPONENT)
-        return "strata-q4-lite"
+    if arch in _ARCH_COMPONENT:
+        return _ARCH_COMPONENT[arch]
     # #9955: older or hand-edited Qwen4 configs without arch / component:strata-q4-lite still name qwen4-35b-a3b
     model_name = str(cfg.get("model_name") or "").strip().lower()
     base_family = str(cfg.get("base_family") or "").strip().lower()
